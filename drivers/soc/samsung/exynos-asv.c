@@ -12,17 +12,25 @@
 #include <linux/array_size.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/energy_model.h>
 #include <linux/errno.h>
 #include <linux/of.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/soc/samsung/exynos-chipid.h>
+#include <linux/thermal.h>
+#include <linux/units.h>
 
 #include "exynos-asv.h"
 #include "exynos5422-asv.h"
 
 #define MHZ 1000000U
+
+#define COLD_TEMP	(10 * MILLIDEGREE_PER_DEGREE)
+#define COLD_TEMP_END	(15 * MILLIDEGREE_PER_DEGREE)
+#define COLD_POLL	(10 * HZ)
+#define COLD_POLL_WARM	(60 * HZ)
 
 static int exynos_asv_update_cpu_opps(struct exynos_asv *asv,
 				      struct device *cpu)
@@ -58,6 +66,9 @@ static int exynos_asv_update_cpu_opps(struct exynos_asv *asv,
 
 		volt = dev_pm_opp_get_voltage(opp);
 		new_volt = asv->opp_get_voltage(subsys, i, volt);
+		if (asv->cold && new_volt < asv->cold_limit)
+			new_volt = min(new_volt + asv->cold_offset,
+				       asv->cold_limit);
 		dev_pm_opp_put(opp);
 
 		if (new_volt == volt)
@@ -117,6 +128,34 @@ static int exynos_asv_update_opps(struct exynos_asv *asv)
 	return	0;
 }
 
+static void exynos_asv_cold_work(struct work_struct *work)
+{
+	struct exynos_asv *asv = container_of(to_delayed_work(work),
+					      struct exynos_asv, cold_work);
+	struct thermal_zone_device *tz;
+	bool cold = asv->cold;
+	int temp;
+
+	/* The margin stays while the temperature is unknown */
+	tz = thermal_zone_get_zone_by_name("cpu0-thermal");
+	if (!IS_ERR(tz) && !thermal_zone_get_temp(tz, &temp)) {
+		if (temp <= COLD_TEMP)
+			cold = true;
+		else if (temp >= COLD_TEMP_END)
+			cold = false;
+	}
+
+	if (cold != asv->cold) {
+		asv->cold = cold;
+		dev_dbg(asv->dev, "cold chip margin %s\n",
+			 cold ? "on" : "off");
+		exynos_asv_update_opps(asv);
+	}
+
+	queue_delayed_work(system_power_efficient_wq, &asv->cold_work,
+			   asv->cold ? COLD_POLL : COLD_POLL_WARM);
+}
+
 int exynos_asv_init(struct device *dev, struct regmap *regmap)
 {
 	int (*probe_func)(struct exynos_asv *asv);
@@ -139,6 +178,9 @@ int exynos_asv_init(struct device *dev, struct regmap *regmap)
 	}
 
 	switch (product_id & EXYNOS_MASK) {
+	case 0xE5420000:
+		probe_func = exynos5420_asv_init;
+		break;
 	case 0xE5422000:
 		probe_func = exynos5422_asv_init;
 		break;
@@ -165,5 +207,20 @@ int exynos_asv_init(struct device *dev, struct regmap *regmap)
 	if (ret < 0)
 		return ret;
 
-	return exynos_asv_update_opps(asv);
+	/* Nobody knows how cold the chip is at boot */
+	asv->cold = asv->cold_offset;
+
+	ret = exynos_asv_update_opps(asv);
+	if (ret < 0 || !asv->cold_offset)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &asv->cold_work,
+					   exynos_asv_cold_work);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_power_efficient_wq, &asv->cold_work,
+			   COLD_POLL);
+
+	return 0;
 }

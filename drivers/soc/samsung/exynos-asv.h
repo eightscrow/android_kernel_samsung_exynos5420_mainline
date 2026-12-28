@@ -9,6 +9,8 @@
 #ifndef __LINUX_SOC_EXYNOS_ASV_H
 #define __LINUX_SOC_EXYNOS_ASV_H
 
+#include <linux/workqueue.h>
+
 struct regmap;
 
 /* HPM, IDS values to select target group */
@@ -48,6 +50,12 @@ struct exynos_asv {
 	bool use_sg;
 	/* ASV bin read from DT */
 	int of_bin;
+
+	/* Extra CPU voltage on a cold chip, 0 if the SoC needs none */
+	unsigned int cold_offset;
+	unsigned int cold_limit;
+	bool cold;
+	struct delayed_work cold_work;
 };
 
 static inline u32 __asv_get_table_entry(const struct exynos_asv_table *table,

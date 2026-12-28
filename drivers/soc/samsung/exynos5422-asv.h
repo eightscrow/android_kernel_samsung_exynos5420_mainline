@@ -20,8 +20,14 @@ enum {
 struct exynos_asv;
 
 #ifdef CONFIG_EXYNOS_ASV_ARM
+int exynos5420_asv_init(struct exynos_asv *asv);
 int exynos5422_asv_init(struct exynos_asv *asv);
 #else
+static inline int exynos5420_asv_init(struct exynos_asv *asv)
+{
+	return -ENOTSUPP;
+}
+
 static inline int exynos5422_asv_init(struct exynos_asv *asv)
 {
 	return -ENOTSUPP;
