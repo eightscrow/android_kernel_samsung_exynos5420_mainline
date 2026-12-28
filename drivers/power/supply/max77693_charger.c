@@ -1117,6 +1117,15 @@ static int max77693_temp_eval_locked(struct max77693_charger *chg)
 static int max77693_set_otg(struct max77693_charger *chg, bool enable)
 {
 	unsigned int data;
+	int ret;
+
+	/* The boost output feeds the USB port in host mode */
+	ret = regmap_write(chg->max77693->regmap,
+			   MAX77693_CHG_REG_CHG_CNFG_11,
+			   enable ? CHG_CNFG_11_VBYPSET_5V :
+				    CHG_CNFG_11_VBYPSET_3V);
+	if (ret)
+		return ret;
 
 	if (enable)
 		data = CHG_CNFG_00_OTG_MASK | CHG_CNFG_00_BOOST_MASK |
