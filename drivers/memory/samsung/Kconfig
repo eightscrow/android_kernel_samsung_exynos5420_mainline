@@ -7,6 +7,15 @@ config SAMSUNG_MC
 
 if SAMSUNG_MC
 
+config EXYNOS5420_DRAM_REFRESH
+	bool "Exynos5420 memory refresh rate by temperature"
+	depends on ARCH_EXYNOS || (COMPILE_TEST && HAS_IOMEM)
+	depends on THERMAL_OF
+	help
+	  Doubles the refresh rate of the memory while the SoC is hot, as a
+	  cooling device on a trip point of the thermal zones. Without it the
+	  memory keeps the rate of the boot loader and can lose data when hot.
+
 config EXYNOS5422_DMC
 	tristate "Exynos5422 Dynamic Memory Controller driver"
 	depends on ARCH_EXYNOS || (COMPILE_TEST && HAS_IOMEM)
