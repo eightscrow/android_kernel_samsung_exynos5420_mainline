@@ -64,8 +64,13 @@ static void android_work(struct work_struct *data)
 			disconnected = true;
 		opts->sw_connected = opts->connected;
 	}
-	if (opts->configured)
-		configured = true;
+	if (opts->configured != opts->sw_configured) {
+		if (opts->configured)
+			configured = true;
+		else if (opts->connected)
+			connected = true;
+		opts->sw_configured = opts->configured;
+	}
 
 	spin_unlock_irqrestore(&opts_lock, flags);
 
@@ -218,17 +223,27 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	flush_work(&opts->work);
 
 	spin_lock_irqsave(&opts_lock, flags);
+	if (android_opts == opts)
+		android_opts = NULL;
+	spin_unlock_irqrestore(&opts_lock, flags);
+
+	/*
+	 * Unregistering may sleep. Every android%d device has devt 0, so
+	 * unregister this one directly, then free its ID.
+	 */
+	if (dev)
+		device_unregister(dev);
+
+	spin_lock_irqsave(&opts_lock, flags);
 	if (opts->device_id >= 0)
 		ida_free(&android_ida, opts->device_id);
-
-	android_opts = NULL;
+	opts->device_id = -1;
 	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 EXPORT_SYMBOL_GPL(android_device_destroy);
 
-void __android_set_connected(struct android_uevent_opts *opts,
+static void __android_set_connected(struct android_uevent_opts *opts,
 		bool connected)
 {
 	unsigned long flags;
@@ -242,7 +257,7 @@ void __android_set_connected(struct android_uevent_opts *opts,
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 
-void __android_set_configured(struct android_uevent_opts *opts,
+static void __android_set_configured(struct android_uevent_opts *opts,
 		bool configured)
 {
 	unsigned long flags;

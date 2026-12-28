@@ -16,6 +16,7 @@ struct android_uevent_opts {
 	bool connected;
 	bool configured;
 	bool sw_connected;
+	bool sw_configured;
 	struct work_struct work;
 	struct ida function_ida;
 };
