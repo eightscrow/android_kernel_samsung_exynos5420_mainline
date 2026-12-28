@@ -285,6 +285,14 @@ static int sec_pmic_resume(struct device *dev)
 
 	if (device_may_wakeup(dev))
 		disable_irq_wake(sec_pmic->irq);
+
+	/*
+	 * The low-power manager may have changed bucks and LDOs over sleep:
+	 * read their registers again.
+	 */
+	if (sec_pmic->device_type == S2MPS11X)
+		regcache_drop_region(sec_pmic->regmap_pmic,
+				     S2MPS11_REG_B1CTRL1, S2MPS11_REG_L38CTRL);
 	enable_irq(sec_pmic->irq);
 
 	return 0;
