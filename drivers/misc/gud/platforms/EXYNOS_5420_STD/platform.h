@@ -17,6 +17,9 @@
 /* Enable Runtime Power Management */
 #define MC_PM_RUNTIME
 
+/* Ask MobiCore before a cluster migration */
+#define MC_BL_NOTIFIER
+
 /* Enable Fastcall worker thread */
 #define MC_FASTCALL_WORKER_THREAD
 

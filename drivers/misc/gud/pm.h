@@ -14,7 +14,7 @@
 
 #include "main.h"
 #ifdef MC_BL_NOTIFIER
-#include <asm/bL_switcher.h>
+#include <linux/soc/samsung/exynos5420-cluster.h>
 #endif
 
 
