@@ -1477,6 +1477,7 @@ static const struct samsung_pll_rate_table exynos5420_epll_24mhz_tbl[] = {
 static const struct samsung_pll_rate_table exynos5420_vpll_24mhz_tbl[] = {
 	PLL_35XX_RATE(24 * MHZ, 600000000U,  200, 2, 2),
 	PLL_35XX_RATE(24 * MHZ, 543000000U,  181, 2, 2),
+	PLL_35XX_RATE(24 * MHZ, 532000000U,  266, 3, 2),
 	PLL_35XX_RATE(24 * MHZ, 480000000U,  160, 2, 2),
 	PLL_35XX_RATE(24 * MHZ, 420000000U,  140, 2, 2),
 	PLL_35XX_RATE(24 * MHZ, 350000000U,  175, 3, 2),
@@ -1516,6 +1517,7 @@ static struct samsung_pll_clock exynos5x_plls[nr_plls] __initdata = {
 		 ((cpud) << 4)))
 
 static const struct exynos_cpuclk_cfg_data exynos5420_eglclk_d[] __initconst = {
+	{ 1900000, E5420_EGL_DIV0(3, 7, 7, 4), },
 	{ 1800000, E5420_EGL_DIV0(3, 7, 7, 4), },
 	{ 1700000, E5420_EGL_DIV0(3, 7, 7, 3), },
 	{ 1600000, E5420_EGL_DIV0(3, 7, 7, 3), },
