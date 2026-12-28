@@ -801,6 +801,10 @@ static void arch_counter_set_user_access(void)
 	else
 		cntkctl |= ARCH_TIMER_USR_VCT_ACCESS_EN;
 
+	/* the 32-bit vdso reads the counter that the kernel uses */
+	if (IS_ENABLED(CONFIG_ARM) && arch_timer_uses_ppi != ARCH_TIMER_VIRT_PPI)
+		cntkctl |= ARCH_TIMER_USR_PCT_ACCESS_EN;
+
 	arch_timer_set_cntkctl(cntkctl);
 }
 
@@ -932,6 +936,11 @@ static void __init arch_counter_register(void)
 
 	arch_timer_read_counter = rd;
 	clocksource_counter.vdso_clock_mode = vdso_default;
+#ifdef CONFIG_ARM
+	if (arch_timer_uses_ppi != ARCH_TIMER_VIRT_PPI &&
+	    vdso_default == VDSO_CLOCKMODE_ARCHTIMER)
+		clocksource_counter.vdso_clock_mode = VDSO_CLOCKMODE_ARCHTIMER_PHYS;
+#endif
 
 	width = arch_counter_get_width();
 	clocksource_counter.mask = CLOCKSOURCE_MASK(width);

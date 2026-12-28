@@ -126,7 +126,10 @@ static __always_inline u64 __arch_get_hw_counter(int clock_mode,
 		return 0;
 
 	isb();
-	cycle_now = read_sysreg(CNTVCT);
+	if (clock_mode == VDSO_CLOCKMODE_ARCHTIMER_PHYS)
+		cycle_now = read_sysreg(CNTPCT);
+	else
+		cycle_now = read_sysreg(CNTVCT);
 
 	return cycle_now;
 #else

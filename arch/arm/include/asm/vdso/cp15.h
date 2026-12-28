@@ -29,6 +29,7 @@
 #define BPIALL				__ACCESS_CP15(c7, 0, c5, 6)
 #define ICIALLU				__ACCESS_CP15(c7, 0, c5, 0)
 
+#define CNTPCT				__ACCESS_CP15_64(0, c14)
 #define CNTVCT				__ACCESS_CP15_64(1, c14)
 
 #endif /* CONFIG_CPU_CP15 */

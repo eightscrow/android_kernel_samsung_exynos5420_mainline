@@ -75,9 +75,6 @@ static bool __init cntvct_functional(void)
 	if (!np)
 		goto out_put;
 
-	if (of_property_read_bool(np, "arm,cpu-registers-not-fw-configured"))
-		goto out_put;
-
 	ret = true;
 
 out_put:
