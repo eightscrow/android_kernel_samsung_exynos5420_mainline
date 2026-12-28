@@ -4,6 +4,7 @@
 // Kyungmin Park <kyungmin.park@samsung.com>
 // Tomasz Figa <t.figa@samsung.com>
 
+#include <linux/cpu_pm.h>
 #include <linux/cpuhotplug.h>
 #include <linux/kernel.h>
 #include <linux/io.h>
@@ -272,6 +273,26 @@ static struct syscore exynos_a15_syscore = {
 	.ops = &exynos_a15_syscore_ops,
 };
 
+/* Every CPU loses it in a stay on the A7 cluster */
+static int exynos_a15_pm_notify(struct notifier_block *nb, unsigned long cmd,
+				void *v)
+{
+	static DEFINE_RAW_SPINLOCK(lock);
+
+	if (cmd != CPU_PM_EXIT)
+		return NOTIFY_DONE;
+
+	raw_spin_lock(&lock);
+	exynos_a15_nc_streaming(smp_processor_id());
+	raw_spin_unlock(&lock);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block exynos_a15_pm_nb = {
+	.notifier_call = exynos_a15_pm_notify,
+};
+
 static int __init exynos_a15_init(void)
 {
 	int ret;
@@ -286,7 +307,7 @@ static int __init exynos_a15_init(void)
 		return ret;
 
 	register_syscore(&exynos_a15_syscore);
-	return 0;
+	return cpu_pm_register_notifier(&exynos_a15_pm_nb);
 }
 arch_initcall(exynos_a15_init);
 
