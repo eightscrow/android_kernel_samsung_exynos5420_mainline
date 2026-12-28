@@ -1088,6 +1088,13 @@ static int __init early_vmalloc(char *arg)
 	unsigned long vmalloc_reserve = memparse(arg, NULL);
 	unsigned long vmalloc_max;
 
+	if (CONFIG_VMALLOC_MAX_MB &&
+	    vmalloc_reserve > CONFIG_VMALLOC_MAX_MB * SZ_1M) {
+		vmalloc_reserve = CONFIG_VMALLOC_MAX_MB * SZ_1M;
+		pr_info("vmalloc area limited to %luMiB\n",
+			vmalloc_reserve >> 20);
+	}
+
 	if (vmalloc_reserve < SZ_16M) {
 		vmalloc_reserve = SZ_16M;
 		pr_warn("vmalloc area is too small, limiting to %luMiB\n",

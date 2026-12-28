@@ -1213,6 +1213,18 @@ config HIGHMEM
 
 	  If unsure, say n.
 
+config VMALLOC_MAX_MB
+	int "Largest vmalloc area the command line may ask for, in MiB" if EXPERT
+	depends on MMU
+	range 0 1024
+	default 0
+	help
+	  Some boot loaders pass a vmalloc= that was meant for an old vendor
+	  kernel. The larger that area is, the less memory the kernel can
+	  use directly. A larger request is lowered to this size.
+
+	  0 means no limit.
+
 config HIGHPTE
 	bool "Allocate 2nd-level pagetables from highmem" if EXPERT
 	depends on HIGHMEM && !PREEMPT_RT
