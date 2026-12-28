@@ -1957,6 +1957,10 @@ static int s5p_mfc_encode_one_frame_v6(struct s5p_mfc_ctx *ctx)
 
 	s5p_mfc_set_slice_mode(ctx);
 
+	/* A forced frame type applies to the next frame only */
+	writel(ctx->force_frame_type & 0x3, mfc_regs->e_frame_insertion);
+	ctx->force_frame_type = V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_DISABLED;
+
 	if (ctx->state != MFCINST_FINISHING)
 		cmd = S5P_FIMV_CH_FRAME_START_V6;
 	else
