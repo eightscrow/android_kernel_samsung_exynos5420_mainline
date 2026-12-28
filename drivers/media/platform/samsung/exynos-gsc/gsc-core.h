@@ -359,6 +359,8 @@ struct gsc_dev {
  * @gsc_ctrls:		G-Scaler control set
  * @ctrls_rdy:          true if the control handler is initialized
  * @out_colorspace:     the colorspace of the OUTPUT queue
+ * @fence_context:	timeline of the fences on destination buffers
+ * @fence_seqno:	number of the last fence
  */
 struct gsc_ctx {
 	struct gsc_frame	s_frame;
@@ -378,6 +380,8 @@ struct gsc_ctx {
 	struct gsc_ctrls	gsc_ctrls;
 	bool			ctrls_rdy;
 	enum v4l2_colorspace out_colorspace;
+	u64			fence_context;
+	u64			fence_seqno;
 };
 
 static inline struct gsc_ctx *file_to_ctx(struct file *filp)

@@ -19,10 +19,126 @@
 #include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/clk.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-fence.h>
+#include <linux/dma-resv.h>
+#include <linux/timer.h>
 
 #include <media/v4l2-ioctl.h>
 
 #include "gsc-core.h"
+
+/*
+ * A display controller can be told to show a DMABUF destination before the
+ * scaler has written it, so give such a buffer a fence. The timer keeps a
+ * stuck job from holding up the display.
+ */
+#define GSC_FENCE_TIMEOUT	msecs_to_jiffies(200)
+
+struct gsc_m2m_buf {
+	struct v4l2_m2m_buffer mb;
+	struct gsc_fence *fence;
+};
+
+struct gsc_fence {
+	struct dma_fence base;
+	struct timer_list timer;
+};
+
+static DEFINE_SPINLOCK(gsc_fence_lock);
+
+static const char *gsc_fence_get_name(struct dma_fence *fence)
+{
+	return GSC_MODULE_NAME;
+}
+
+static const struct dma_fence_ops gsc_fence_ops = {
+	.get_driver_name = gsc_fence_get_name,
+	.get_timeline_name = gsc_fence_get_name,
+};
+
+static void gsc_fence_timeout(struct timer_list *t)
+{
+	struct gsc_fence *fence = timer_container_of(fence, t, timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&gsc_fence_lock, flags);
+	if (!dma_fence_is_signaled_locked(&fence->base)) {
+		pr_err("job timed out\n");
+		dma_fence_set_error(&fence->base, -ETIMEDOUT);
+		dma_fence_signal_locked(&fence->base);
+	}
+	spin_unlock_irqrestore(&gsc_fence_lock, flags);
+	dma_fence_put(&fence->base);
+}
+
+static struct gsc_m2m_buf *to_gsc_m2m_buf(struct vb2_v4l2_buffer *vbuf)
+{
+	return container_of(vbuf, struct gsc_m2m_buf, mb.vb);
+}
+
+static int gsc_m2m_add_fence(struct gsc_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
+{
+	struct dma_buf *dbuf = vbuf->vb2_buf.planes[0].dbuf;
+	struct dma_resv *resv;
+	struct gsc_fence *fence;
+	int ret;
+
+	if (!dbuf)
+		return -EINVAL;
+	resv = dbuf->resv;
+
+	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+	if (!fence)
+		return -ENOMEM;
+
+	dma_fence_init(&fence->base, &gsc_fence_ops, &gsc_fence_lock,
+		       ctx->fence_context, ++ctx->fence_seqno);
+
+	dma_resv_lock(resv, NULL);
+	ret = dma_resv_reserve_fences(resv, 1);
+	if (!ret)
+		dma_resv_add_fence(resv, &fence->base, DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(resv);
+	if (ret) {
+		dma_fence_put(&fence->base);
+		return ret;
+	}
+
+	/* one reference for the timer, one for the buffer */
+	dma_fence_get(&fence->base);
+	timer_setup(&fence->timer, gsc_fence_timeout, 0);
+	mod_timer(&fence->timer, jiffies + GSC_FENCE_TIMEOUT);
+	to_gsc_m2m_buf(vbuf)->fence = fence;
+	return 0;
+}
+
+static void gsc_m2m_signal_fence(struct vb2_v4l2_buffer *vbuf, int vb_state)
+{
+	struct gsc_m2m_buf *buf = to_gsc_m2m_buf(vbuf);
+	struct gsc_fence *fence = buf->fence;
+	unsigned long flags;
+
+	if (fence) {
+		buf->fence = NULL;
+		spin_lock_irqsave(&gsc_fence_lock, flags);
+		if (!dma_fence_is_signaled_locked(&fence->base)) {
+			if (vb_state != VB2_BUF_STATE_DONE)
+				dma_fence_set_error(&fence->base, -EIO);
+			dma_fence_signal_locked(&fence->base);
+		}
+		spin_unlock_irqrestore(&gsc_fence_lock, flags);
+		if (timer_delete(&fence->timer))
+			dma_fence_put(&fence->base);
+		dma_fence_put(&fence->base);
+	}
+}
+
+static void gsc_m2m_dst_done(struct vb2_v4l2_buffer *vbuf, int vb_state)
+{
+	gsc_m2m_signal_fence(vbuf, vb_state);
+	v4l2_m2m_buf_done(vbuf, vb_state);
+}
 
 static int gsc_m2m_ctx_stop_req(struct gsc_ctx *ctx)
 {
@@ -71,7 +187,7 @@ static void __gsc_m2m_cleanup_queue(struct gsc_ctx *ctx)
 
 	while (v4l2_m2m_num_dst_bufs_ready(ctx->m2m_ctx) > 0) {
 		dst_vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
-		v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
+		gsc_m2m_dst_done(dst_vb, VB2_BUF_STATE_ERROR);
 	}
 }
 
@@ -105,7 +221,7 @@ void gsc_m2m_job_finish(struct gsc_ctx *ctx, int vb_state)
 			& V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
 
 		v4l2_m2m_buf_done(src_vb, vb_state);
-		v4l2_m2m_buf_done(dst_vb, vb_state);
+		gsc_m2m_dst_done(dst_vb, vb_state);
 
 		v4l2_m2m_job_finish(ctx->gsc_dev->m2m.m2m_dev,
 				    ctx->m2m_ctx);
@@ -243,11 +359,19 @@ static int gsc_m2m_queue_setup(struct vb2_queue *vq,
 	return 0;
 }
 
+static void gsc_m2m_buf_cleanup(struct vb2_buffer *vb)
+{
+	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type))
+		gsc_m2m_signal_fence(to_vb2_v4l2_buffer(vb),
+				     VB2_BUF_STATE_ERROR);
+}
+
 static int gsc_m2m_buf_prepare(struct vb2_buffer *vb)
 {
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct gsc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct gsc_frame *frame;
-	int i;
+	int i, ret;
 
 	frame = ctx_get_frame(ctx, vb->vb2_queue->type);
 	if (IS_ERR(frame))
@@ -256,6 +380,11 @@ static int gsc_m2m_buf_prepare(struct vb2_buffer *vb)
 	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type)) {
 		for (i = 0; i < frame->fmt->num_planes; i++)
 			vb2_set_plane_payload(vb, i, frame->payload[i]);
+		if (vb->memory == VB2_MEMORY_DMABUF && !to_gsc_m2m_buf(vbuf)->fence) {
+			ret = gsc_m2m_add_fence(ctx, vbuf);
+			if (ret)
+				return ret;
+		}
 	}
 
 	return 0;
@@ -275,6 +404,7 @@ static void gsc_m2m_buf_queue(struct vb2_buffer *vb)
 static const struct vb2_ops gsc_m2m_qops = {
 	.queue_setup	 = gsc_m2m_queue_setup,
 	.buf_prepare	 = gsc_m2m_buf_prepare,
+	.buf_cleanup	 = gsc_m2m_buf_cleanup,
 	.buf_queue	 = gsc_m2m_buf_queue,
 	.stop_streaming	 = gsc_m2m_stop_streaming,
 	.start_streaming = gsc_m2m_start_streaming,
@@ -593,7 +723,7 @@ static int queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->drv_priv = ctx;
 	dst_vq->ops = &gsc_m2m_qops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
-	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst_vq->buf_struct_size = sizeof(struct gsc_m2m_buf);
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->gsc_dev->lock;
 	dst_vq->dev = &ctx->gsc_dev->pdev->dev;
@@ -636,6 +766,7 @@ static int gsc_m2m_open(struct file *file)
 	ctx->flags = 0;
 	ctx->in_path = GSC_DMA;
 	ctx->out_path = GSC_DMA;
+	ctx->fence_context = dma_fence_context_alloc(1);
 
 	ctx->m2m_ctx = v4l2_m2m_ctx_init(gsc->m2m.m2m_dev, ctx, queue_init);
 	if (IS_ERR(ctx->m2m_ctx)) {
