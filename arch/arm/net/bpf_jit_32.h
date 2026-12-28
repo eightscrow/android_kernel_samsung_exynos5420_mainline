@@ -87,6 +87,11 @@
 #define ARM_INST_LDR_I		0x05100000
 #define ARM_INST_LDR_R		0x07900000
 
+#define ARM_INST_LDREX		0x01900f9f
+#define ARM_INST_LDREXD		0x01b00f9f
+#define ARM_INST_STREX		0x01800f90
+#define ARM_INST_STREXD		0x01a00f90
+
 #define ARM_INST_LDM		0x08900000
 #define ARM_INST_LDM_IA		0x08b00000
 
@@ -276,5 +281,11 @@
 #define ARM_MLS(rd, rn, rm, ra)	(ARM_INST_MLS | (rd) << 16 | (rn) | (rm) << 8 \
 				 | (ra) << 12)
 #define ARM_UXTH(rd, rm)	(ARM_INST_UXTH | (rd) << 12 | (rm))
+
+/* The doubleword forms use the register pair rt, rt + 1; rt is even */
+#define ARM_LDREX(rt, rn)	(ARM_INST_LDREX | (rn) << 16 | (rt) << 12)
+#define ARM_LDREXD(rt, rn)	(ARM_INST_LDREXD | (rn) << 16 | (rt) << 12)
+#define ARM_STREX(rd, rt, rn)	(ARM_INST_STREX | (rn) << 16 | (rd) << 12 | (rt))
+#define ARM_STREXD(rd, rt, rn)	(ARM_INST_STREXD | (rn) << 16 | (rd) << 12 | (rt))
 
 #endif /* PFILTER_OPCODES_ARM_H */

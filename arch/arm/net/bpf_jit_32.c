@@ -1258,6 +1258,43 @@ static inline void emit_str_r(const s8 dst, const s8 src[],
 	}
 }
 
+/* lock *(size *)(dst + off) += src, without a return value */
+static void emit_atomic_add(const s8 dst, const s8 src[], s16 off,
+			    struct jit_ctx *ctx, const u8 sz)
+{
+	const s8 *tmp = bpf2a32[TMP_REG_1];
+	const s8 *val = bpf2a32[TMP_REG_2];
+	const s8 *rs;
+	s8 rn;
+
+	rn = arm_bpf_get_reg32(dst, ARM_LR, ctx);
+	if (off) {
+		emit_mov_i(ARM_IP, off, ctx);
+		emit(ARM_ADD_R(ARM_LR, rn, ARM_IP), ctx);
+		rn = ARM_LR;
+	}
+
+	if (sz == BPF_DW) {
+		rs = arm_bpf_get_reg64(src, tmp, ctx);
+		emit(ARM_LDREXD(val[1], rn), ctx);
+		emit(ARM_ADDS_R(val[1], val[1], rs[1]), ctx);
+		emit(ARM_ADC_R(val[0], val[0], rs[0]), ctx);
+		emit(ARM_STREXD(ARM_IP, val[1], rn), ctx);
+		emit(ARM_CMP_I(ARM_IP, 0), ctx);
+		/* Back to ldrexd: five instructions, and the PC is two ahead */
+		_emit(ARM_COND_NE, ARM_B(-7), ctx);
+	} else {
+		s8 rm = arm_bpf_get_reg32(src_lo, tmp[1], ctx);
+
+		emit(ARM_LDREX(val[1], rn), ctx);
+		emit(ARM_ADD_R(val[1], val[1], rm), ctx);
+		emit(ARM_STREX(ARM_IP, val[1], rn), ctx);
+		emit(ARM_CMP_I(ARM_IP, 0), ctx);
+		/* Back to ldrex: four instructions, and the PC is two ahead */
+		_emit(ARM_COND_NE, ARM_B(-6), ctx);
+	}
+}
+
 /* dst = *(size*)(src + off) */
 static inline void emit_ldx_r(const s8 dst[], const s8 src,
 			      s16 off, struct jit_ctx *ctx, const u8 sz){
@@ -1898,7 +1935,11 @@ exit:
 	/* Atomic ops */
 	case BPF_STX | BPF_ATOMIC | BPF_W:
 	case BPF_STX | BPF_ATOMIC | BPF_DW:
-		goto notyet;
+		if (imm != BPF_ADD || IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) ||
+		    ctx->cpu_architecture < CPU_ARCH_ARMv7)
+			goto notyet;
+		emit_atomic_add(dst_lo, src, off, ctx, BPF_SIZE(code));
+		break;
 	/* STX: *(size *)(dst + off) = src */
 	case BPF_STX | BPF_MEM | BPF_W:
 	case BPF_STX | BPF_MEM | BPF_H:
