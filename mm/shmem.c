@@ -72,6 +72,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
 #include <linux/ctype.h>
 #include <linux/migrate.h>
 #include <linux/highmem.h>
+#include <linux/vmalloc.h>
 #include <linux/seq_file.h>
 #include <linux/magic.h>
 #include <linux/syscalls.h>
@@ -2510,6 +2511,33 @@ failed_nolock:
 	return error;
 }
 
+#define SHMEM_CLEAR_PAGES	32
+
+/* Clear a new folio, high pages in runs, because each mapping has a cost */
+static void shmem_clear_folio(struct folio *folio)
+{
+	long i, n = folio_nr_pages(folio);
+
+	while (folio_test_highmem(folio) && n >= SHMEM_CLEAR_PAGES) {
+		struct page *pages[SHMEM_CLEAR_PAGES];
+		void *addr;
+
+		for (i = 0; i < SHMEM_CLEAR_PAGES; i++)
+			pages[i] = folio_page(folio, n - SHMEM_CLEAR_PAGES + i);
+
+		addr = vm_map_ram(pages, SHMEM_CLEAR_PAGES, NUMA_NO_NODE);
+		if (!addr)
+			break;
+
+		memset(addr, 0, SHMEM_CLEAR_PAGES * PAGE_SIZE);
+		vm_unmap_ram(addr, SHMEM_CLEAR_PAGES);
+		n -= SHMEM_CLEAR_PAGES;
+	}
+
+	for (i = 0; i < n; i++)
+		clear_highpage(folio_page(folio, i));
+}
+
 /*
  * shmem_get_folio_gfp - find page in cache, or get from swap, or allocate
  *
@@ -2666,10 +2694,7 @@ clear:
 	 * it now, lest undo on failure cancel our earlier guarantee.
 	 */
 	if (sgp != SGP_WRITE && !folio_test_uptodate(folio)) {
-		long i, n = folio_nr_pages(folio);
-
-		for (i = 0; i < n; i++)
-			clear_highpage(folio_page(folio, i));
+		shmem_clear_folio(folio);
 		flush_dcache_folio(folio);
 		folio_mark_uptodate(folio);
 	}
