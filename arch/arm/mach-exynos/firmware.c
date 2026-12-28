@@ -4,11 +4,13 @@
 // Kyungmin Park <kyungmin.park@samsung.com>
 // Tomasz Figa <t.figa@samsung.com>
 
+#include <linux/cpuhotplug.h>
 #include <linux/kernel.h>
 #include <linux/io.h>
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/syscore_ops.h>
 
 #include <asm/cacheflush.h>
 #include <asm/cputype.h>
@@ -234,6 +236,59 @@ void __init exynos_firmware_init(void)
 		outer_cache.configure = exynos_l2_configure;
 	}
 }
+
+#define A15_ACTLR_NC_STREAMING	BIT(24)
+
+/*
+ * Streaming of non-cacheable reads. The non-secure world can read ACTLR,
+ * only the firmware can write it.
+ */
+static int exynos_a15_nc_streaming(unsigned int cpu)
+{
+	u32 actlr;
+
+	if (read_cpuid_part() != ARM_CPU_PART_CORTEX_A15)
+		return 0;
+
+	asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
+	if (!(actlr & A15_ACTLR_NC_STREAMING))
+		exynos_smc(SMC_CMD_REG, SMC_REG_ID_CP15(1, 0, 0, 1),
+			   actlr | A15_ACTLR_NC_STREAMING, 0);
+
+	return 0;
+}
+
+/* The boot CPU loses the bit in system sleep */
+static void exynos_a15_resume(void *data)
+{
+	exynos_a15_nc_streaming(smp_processor_id());
+}
+
+static const struct syscore_ops exynos_a15_syscore_ops = {
+	.resume = exynos_a15_resume,
+};
+
+static struct syscore exynos_a15_syscore = {
+	.ops = &exynos_a15_syscore_ops,
+};
+
+static int __init exynos_a15_init(void)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("samsung,exynos5420") ||
+	    !exynos_secure_firmware_available())
+		return 0;
+
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "arm/exynos:a15",
+				exynos_a15_nc_streaming, NULL);
+	if (ret < 0)
+		return ret;
+
+	register_syscore(&exynos_a15_syscore);
+	return 0;
+}
+arch_initcall(exynos_a15_init);
 
 #define REG_CPU_STATE_ADDR	(sysram_ns_base_addr + 0x28)
 #define BOOT_MODE_MASK		0x1f

@@ -29,7 +29,10 @@
 #define SMC_CMD_REG		(-101)
 
 /* defines for SMC_CMD_REG */
+#define SMC_REG_CLASS_CP15	(0x0 << 30)
 #define SMC_REG_CLASS_SFR_W	(0x1 << 30)
+#define SMC_REG_ID_CP15(crn, op1, crm, op2) \
+	(SMC_REG_CLASS_CP15 | ((crn) << 10) | ((op1) << 7) | ((crm) << 3) | (op2))
 #define SMC_REG_ID_SFR_W(addr)	(SMC_REG_CLASS_SFR_W | ((addr) >> 2))
 
 #ifndef __ASSEMBLY__
