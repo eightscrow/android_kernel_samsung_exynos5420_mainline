@@ -3349,6 +3349,15 @@ done:
 	return err;
 }
 
+static bool brcmf_bss_ies_valid(const struct brcmf_bss_info_le *bi)
+{
+	u32 length = le32_to_cpu(bi->length);
+	u32 ie_offset = le16_to_cpu(bi->ie_offset);
+
+	return length <= WL_BSS_INFO_MAX && ie_offset <= length &&
+	       le32_to_cpu(bi->ie_length) <= length - ie_offset;
+}
+
 static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 				   struct brcmf_bss_info_le *bi)
 {
@@ -3367,6 +3376,11 @@ static s32 brcmf_inform_single_bss(struct brcmf_cfg80211_info *cfg,
 
 	if (le32_to_cpu(bi->length) > WL_BSS_INFO_MAX) {
 		bphy_err(drvr, "Bss info is larger than buffer. Discarding\n");
+		return -EINVAL;
+	}
+
+	if (!brcmf_bss_ies_valid(bi)) {
+		bphy_err(drvr, "Bss info has IEs outside of it. Discarding\n");
 		return -EINVAL;
 	}
 
@@ -3484,6 +3498,12 @@ static s32 brcmf_inform_ibss(struct brcmf_cfg80211_info *cfg,
 	}
 
 	bi = (struct brcmf_bss_info_le *)(buf + 4);
+	if (le32_to_cpu(bi->length) > WL_BSS_INFO_MAX - 4 ||
+	    !brcmf_bss_ies_valid(bi)) {
+		bphy_err(drvr, "invalid bss info\n");
+		err = -EINVAL;
+		goto CleanUp;
+	}
 
 	ch.chspec = le16_to_cpu(bi->chanspec);
 	cfg->d11inf.decchspec(&ch);
