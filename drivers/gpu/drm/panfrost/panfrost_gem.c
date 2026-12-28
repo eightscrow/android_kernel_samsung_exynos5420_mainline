@@ -327,6 +327,13 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
 
+	/*
+	 * Heap objects can not be mapped by user space. Every client has a
+	 * large one, and 32-bit kernels have only 4 GiB of mmap offsets.
+	 */
+	if (bo->is_heap)
+		drm_gem_free_mmap_offset(&shmem->base);
+
 	panfrost_gem_debugfs_bo_add(pfdev, bo);
 	return bo;
 }
