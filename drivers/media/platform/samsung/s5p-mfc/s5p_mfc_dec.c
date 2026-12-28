@@ -890,6 +890,17 @@ static int vidioc_g_selection(struct file *file, void *priv,
 	return 0;
 }
 
+/* A STOP is pending on a queued buffer. Called with dev->irqlock held. */
+static bool s5p_mfc_stop_queued(struct s5p_mfc_ctx *ctx)
+{
+	struct s5p_mfc_buf *buf;
+
+	list_for_each_entry(buf, &ctx->src_queue, list)
+		if (buf->flags & MFC_BUF_FLAG_EOS)
+			return true;
+	return false;
+}
+
 static int vidioc_decoder_cmd(struct file *file, void *priv,
 			      struct v4l2_decoder_cmd *cmd)
 {
@@ -924,6 +935,26 @@ static int vidioc_decoder_cmd(struct file *file, void *priv,
 				buf->flags |= MFC_BUF_FLAG_EOS;
 			spin_unlock_irqrestore(&dev->irqlock, flags);
 		}
+		break;
+	case V4L2_DEC_CMD_START:
+		if (cmd->flags != 0)
+			return -EINVAL;
+
+		spin_lock_irqsave(&dev->irqlock, flags);
+		if (ctx->state == MFCINST_FINISHING ||
+		    s5p_mfc_stop_queued(ctx)) {
+			/* the last frames are still on their way */
+			spin_unlock_irqrestore(&dev->irqlock, flags);
+			return -EBUSY;
+		}
+		if (ctx->state == MFCINST_FINISHED) {
+			vb2_clear_last_buffer_dequeued(&ctx->vq_dst);
+			ctx->state = MFCINST_RUNNING;
+			if (s5p_mfc_dec_ctx_ready(ctx))
+				set_work_bit_irqsave(ctx);
+		}
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
 		break;
 	default:
 		return -EINVAL;
@@ -1132,7 +1163,6 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 	unsigned long flags;
 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
 	struct s5p_mfc_dev *dev = ctx->dev;
-	int aborted = 0;
 
 	spin_lock_irqsave(&dev->irqlock, flags);
 	if ((ctx->state == MFCINST_RES_CHANGE_INIT ||
@@ -1144,15 +1174,29 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		s5p_mfc_wait_for_done_ctx(ctx,
 					  S5P_MFC_R2H_CMD_FRAME_DONE_RET, 0);
 		spin_lock_irqsave(&dev->irqlock, flags);
+	} else if ((ctx->state == MFCINST_GOT_INST ||
+		    ctx->state == MFCINST_RES_CHANGE_END) &&
+		   dev->curr_ctx == ctx->num && dev->hw_lock) {
+		/* the hardware reads the header from a stream buffer */
+		clear_work_bit(ctx);
+		spin_unlock_irqrestore(&dev->irqlock, flags);
+		s5p_mfc_wait_for_done_ctx(ctx,
+					  S5P_MFC_R2H_CMD_SEQ_DONE_RET, 0);
+		spin_lock_irqsave(&dev->irqlock, flags);
 	} else if ((ctx->state == MFCINST_FINISHING ||
 		ctx->state ==  MFCINST_RUNNING) &&
 		dev->curr_ctx == ctx->num && dev->hw_lock) {
 		ctx->state = MFCINST_ABORT;
+		/*
+		 * The interrupt starts the next run at once, and a run clears
+		 * the flags that the wait below looks at.
+		 */
+		clear_work_bit(ctx);
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 		s5p_mfc_wait_for_done_ctx(ctx,
 					S5P_MFC_R2H_CMD_FRAME_DONE_RET, 0);
-		aborted = 1;
 		spin_lock_irqsave(&dev->irqlock, flags);
+		ctx->state = MFCINST_RUNNING;
 	}
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
@@ -1176,8 +1220,6 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		INIT_LIST_HEAD(&ctx->src_queue);
 		ctx->src_queue_cnt = 0;
 	}
-	if (aborted)
-		ctx->state = MFCINST_RUNNING;
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 }
 
