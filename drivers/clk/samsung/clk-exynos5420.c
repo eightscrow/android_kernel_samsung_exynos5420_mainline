@@ -15,6 +15,7 @@
 #include <linux/of_address.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/syscore_ops.h>
 
 #include "clk.h"
@@ -87,6 +88,7 @@
 #define DIV_TOP0		0x10500
 #define DIV_TOP1		0x10504
 #define DIV_TOP2		0x10508
+#define DIV_STAT_TOP2		0x10608
 #define DIV_TOP8		0x10520 /* 5800 specific */
 #define DIV_TOP9		0x10524 /* 5800 specific */
 #define DIV_DISP10		0x1052c
@@ -1740,6 +1742,7 @@ static void exynos5420_g3d_set(struct exynos5420_g3d_bridge *b, bool dpll,
 {
 	void __iomem *mux = b->reg_base + SRC_TOP2;
 	void __iomem *dreg = b->reg_base + DIV_TOP2;
+	void __iomem *dstat = b->reg_base + DIV_STAT_TOP2;
 	unsigned long flags;
 	u32 val;
 
@@ -1749,6 +1752,10 @@ static void exynos5420_g3d_set(struct exynos5420_g3d_bridge *b, bool dpll,
 		val = readl(dreg) & ~(EXYNOS5420_G3D_DIV_MASK <<
 				      EXYNOS5420_G3D_DIV_SHIFT);
 		writel(val | div << EXYNOS5420_G3D_DIV_SHIFT, dreg);
+		if (readl_poll_timeout_atomic(dstat, val,
+					      !(val & BIT(EXYNOS5420_G3D_DIV_SHIFT)),
+					      1, 20))
+			pr_warn("%s: divider still changing\n", __func__);
 		writel(readl(mux) | BIT(EXYNOS5420_G3D_MUX_SHIFT), mux);
 	} else {
 		/* back to VPLL (still divided down), then restore the divider */
