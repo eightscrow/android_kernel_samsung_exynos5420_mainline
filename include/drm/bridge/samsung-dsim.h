@@ -59,6 +59,7 @@ struct samsung_dsim_driver_data {
 	unsigned int has_clklane_stop:1;
 	unsigned int has_broken_fifoctrl_emptyhdr:1;
 	unsigned int has_sfrctrl:1;
+	unsigned int fixed_phy_timing:1;
 	struct clk_bulk_data *clk_data;
 	unsigned int num_clks;
 	unsigned int min_freq;
@@ -90,6 +91,8 @@ struct samsung_dsim_host_ops {
 	int (*attach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
 	void (*detach)(struct samsung_dsim *dsim, struct mipi_dsi_device *device);
 	irqreturn_t (*te_irq_handler)(struct samsung_dsim *dsim);
+	int (*wait_frame_done)(struct samsung_dsim *dsim);
+	void (*release_frames)(struct samsung_dsim *dsim);
 };
 
 struct samsung_dsim_plat_data {
@@ -121,6 +124,11 @@ struct samsung_dsim {
 
 	bool swap_dn_dp_clk;
 	bool swap_dn_dp_data;
+	bool behind_mic;
+	struct mutex cmd_tx_lock;
+	struct task_struct *cmd_tx_owner;
+	atomic_t te_block;
+	bool cmd_tx_active;
 	int state;
 	struct drm_property *brightness;
 	struct completion completed;
@@ -137,5 +145,13 @@ struct samsung_dsim {
 extern int samsung_dsim_probe(struct platform_device *pdev);
 extern void samsung_dsim_remove(struct platform_device *pdev);
 extern const struct dev_pm_ops samsung_dsim_pm_ops;
+
+#if IS_ENABLED(CONFIG_DRM_SAMSUNG_DSIM)
+int samsung_dsim_cmd_tx_begin(struct mipi_dsi_host *host);
+void samsung_dsim_cmd_tx_end(struct mipi_dsi_host *host);
+#else
+static inline int samsung_dsim_cmd_tx_begin(struct mipi_dsi_host *host) { return 0; }
+static inline void samsung_dsim_cmd_tx_end(struct mipi_dsi_host *host) {}
+#endif
 
 #endif /* __SAMSUNG_DSIM__ */

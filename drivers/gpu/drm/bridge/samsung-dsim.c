@@ -18,6 +18,7 @@
 #include <linux/irq.h>
 #include <linux/media-bus-format.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/units.h>
@@ -107,6 +108,9 @@
 #define DSIM_MAIN_STAND_BY		BIT(31)
 #define DSIM_MAIN_VRESOL(x, num_bits)	(((x) & ((1 << (num_bits)) - 1)) << 16)
 #define DSIM_MAIN_HRESOL(x, num_bits)	(((x) & ((1 << (num_bits)) - 1)) << 0)
+
+/* DSIM_MIC_CTRL */
+#define DSIM_MIC_CTRL_EN		BIT(1)
 
 /* DSIM_MVPORCH */
 #define DSIM_CMD_ALLOW(x)		((x) << 28)
@@ -276,6 +280,9 @@ enum reg_idx {
 	DSIM_PHYTIMING_REG,
 	DSIM_PHYTIMING1_REG,
 	DSIM_PHYTIMING2_REG,
+	DSIM_MICCTRL_REG,
+	DSIM_MICH_REG,
+	DSIM_MICHFP_REG,
 	NUM_REGS
 };
 
@@ -301,6 +308,10 @@ static const unsigned int exynos_reg_ofs[] = {
 	[DSIM_PHYTIMING_REG] =  0x64,
 	[DSIM_PHYTIMING1_REG] =  0x68,
 	[DSIM_PHYTIMING2_REG] =  0x6c,
+	/* MIC offsets from regs-mipidsim.h. */
+	[DSIM_MICCTRL_REG] = 0x88,
+	[DSIM_MICH_REG] = 0x90,
+	[DSIM_MICHFP_REG] = 0x9c,
 };
 
 static const unsigned int exynos5433_reg_ofs[] = {
@@ -529,6 +540,8 @@ static const struct samsung_dsim_driver_data exynos5_dsi_driver_data = {
 	.reg_ofs = exynos_reg_ofs,
 	.plltmr_reg = 0x58,
 	.has_legacy_status_reg = 1,
+	/* s5p_mipi_dsi.c uses fixed timings for the 2x PLL lane rate. */
+	.fixed_phy_timing = 1,
 	.clk_data = exynos3_clk_bulk_data,
 	.num_clks = ARRAY_SIZE(exynos3_clk_bulk_data),
 	.max_freq = 1000,
@@ -933,6 +946,29 @@ static void samsung_dsim_set_phy_ctrl(struct samsung_dsim *dsi)
 	if (driver_data->has_freqband)
 		return;
 
+	if (driver_data->fixed_phy_timing && dsi->behind_mic) {
+		reg = reg_values[PHYCTRL_ULPS_EXIT] |
+		      reg_values[PHYCTRL_VREG_LP] |
+		      reg_values[PHYCTRL_SLEW_UP];
+		samsung_dsim_write(dsi, DSIM_PHYCTRL_REG, reg);
+
+		reg = reg_values[PHYTIMING_LPX] |
+		      reg_values[PHYTIMING_HS_EXIT];
+		samsung_dsim_write(dsi, DSIM_PHYTIMING_REG, reg);
+
+		reg = reg_values[PHYTIMING_CLK_PREPARE] |
+		      reg_values[PHYTIMING_CLK_ZERO] |
+		      reg_values[PHYTIMING_CLK_POST] |
+		      reg_values[PHYTIMING_CLK_TRAIL];
+		samsung_dsim_write(dsi, DSIM_PHYTIMING1_REG, reg);
+
+		reg = reg_values[PHYTIMING_HS_PREPARE] |
+		      reg_values[PHYTIMING_HS_ZERO] |
+		      reg_values[PHYTIMING_HS_TRAIL];
+		samsung_dsim_write(dsi, DSIM_PHYTIMING2_REG, reg);
+		return;
+	}
+
 	phy_mipi_dphy_get_default_config_for_hsclk(dsi->hs_clock,
 						   dsi->lanes, &cfg);
 
@@ -1165,39 +1201,63 @@ static void samsung_dsim_set_display_mode(struct samsung_dsim *dsi)
 	struct drm_display_mode *m = &dsi->mode;
 	unsigned int num_bits_resol = dsi->driver_data->num_bits_resol;
 	unsigned int main_vsa_offset = dsi->driver_data->main_vsa_offset;
+	unsigned int vres_bits = num_bits_resol;
+	int width = m->hdisplay;
+	int hfp = m->hsync_start - m->hdisplay;
 	u32 reg;
 
+	if (dsi->behind_mic) {
+		/* Bitstream width and HFP from s5p_mipi_dsi_lowlevel.c. */
+		width = width / 4 * 2 + width % 4;
+		vres_bits = 12;
+
+		reg = samsung_dsim_read(dsi, DSIM_MICCTRL_REG);
+		samsung_dsim_write(dsi, DSIM_MICCTRL_REG,
+				   reg | DSIM_MIC_CTRL_EN);
+		samsung_dsim_write(dsi, DSIM_MICH_REG, width);
+		samsung_dsim_write(dsi, DSIM_MICHFP_REG, width + hfp);
+	}
+
 	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO) {
-		u64 byte_clk = dsi->hs_clock / 8;
-		u64 pix_clk = m->clock * 1000;
+		int hbp = m->htotal - m->hsync_end;
+		int hsa = m->hsync_end - m->hsync_start;
+		int stable_vfp = m->vsync_start - m->vdisplay;
+		u32 cmd_allow = 0xf;
 
-		int hfp = DIV64_U64_ROUND_UP((m->hsync_start - m->hdisplay) * byte_clk, pix_clk);
-		int hbp = DIV64_U64_ROUND_UP((m->htotal - m->hsync_end) * byte_clk, pix_clk);
-		int hsa = DIV64_U64_ROUND_UP((m->hsync_end - m->hsync_start) * byte_clk, pix_clk);
+		if (dsi->behind_mic) {
+			/* Command window from board-chagall-display.c. */
+			stable_vfp = 1;
+			cmd_allow = 6;
+		} else {
+			u64 byte_clk = dsi->hs_clock / 8;
+			u64 pix_clk = m->clock * 1000;
 
-		/* remove packet overhead when possible */
-		hfp = max(hfp - 6, 0);
-		hbp = max(hbp - 6, 0);
-		hsa = max(hsa - 6, 0);
+			hfp = DIV64_U64_ROUND_UP(hfp * byte_clk, pix_clk);
+			hbp = DIV64_U64_ROUND_UP(hbp * byte_clk, pix_clk);
+			hsa = DIV64_U64_ROUND_UP(hsa * byte_clk, pix_clk);
 
-		dev_dbg(dsi->dev, "calculated hfp: %u, hbp: %u, hsa: %u",
-			hfp, hbp, hsa);
+			/* Remove packet overhead when possible. */
+			hfp = max(hfp - 6, 0);
+			hbp = max(hbp - 6, 0);
+			hsa = max(hsa - 6, 0);
 
-		reg = DSIM_CMD_ALLOW(0xf)
-			| DSIM_STABLE_VFP(m->vsync_start - m->vdisplay)
-			| DSIM_MAIN_VBP(m->vtotal - m->vsync_end);
+			dev_dbg(dsi->dev, "calculated hfp: %u, hbp: %u, hsa: %u\n",
+				hfp, hbp, hsa);
+		}
+
+		reg = DSIM_CMD_ALLOW(cmd_allow) | DSIM_STABLE_VFP(stable_vfp) |
+		      DSIM_MAIN_VBP(m->vtotal - m->vsync_end);
 		samsung_dsim_write(dsi, DSIM_MVPORCH_REG, reg);
 
 		reg = DSIM_MAIN_HFP(hfp) | DSIM_MAIN_HBP(hbp);
 		samsung_dsim_write(dsi, DSIM_MHPORCH_REG, reg);
 
-		reg = DSIM_MAIN_VSA(m->vsync_end - m->vsync_start, main_vsa_offset)
-			| DSIM_MAIN_HSA(hsa);
+		reg = DSIM_MAIN_VSA(m->vsync_end - m->vsync_start,
+				    main_vsa_offset) | DSIM_MAIN_HSA(hsa);
 		samsung_dsim_write(dsi, DSIM_MSYNC_REG, reg);
 	}
-	reg =  DSIM_MAIN_HRESOL(m->hdisplay, num_bits_resol) |
-		DSIM_MAIN_VRESOL(m->vdisplay, num_bits_resol);
-
+	reg = DSIM_MAIN_HRESOL(width, num_bits_resol) |
+	      DSIM_MAIN_VRESOL(m->vdisplay, vres_bits);
 	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg);
 
 	dev_dbg(dsi->dev, "LCD size = %dx%d\n", m->hdisplay, m->vdisplay);
@@ -1851,6 +1911,10 @@ static irqreturn_t samsung_dsim_te_irq_handler(int irq, void *dev_id)
 	struct samsung_dsim *dsi = (struct samsung_dsim *)dev_id;
 	const struct samsung_dsim_plat_data *pdata = dsi->plat_data;
 
+	/* samsung_dsim_cmd_tx_begin() keeps frames away from the commands */
+	if (atomic_read(&dsi->te_block))
+		return IRQ_HANDLED;
+
 	if (pdata->host_ops && pdata->host_ops->te_irq_handler)
 		return pdata->host_ops->te_irq_handler(dsi);
 
@@ -1963,9 +2027,10 @@ of_find_panel_or_bridge:
 	 * This is a temporary solution and should be made by more generic way.
 	 *
 	 * If attached panel device is for command mode one, dsi should register
-	 * TE interrupt handler.
+	 * TE interrupt handler. The panels behind an Exynos5420 MIC have a
+	 * frame memory as well and show in video mode when they take a frame.
 	 */
-	if (!(device->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+	if (dsi->behind_mic || !(device->mode_flags & MIPI_DSI_MODE_VIDEO)) {
 		ret = samsung_dsim_register_te_irq(dsi, &device->dev);
 		if (ret)
 			goto err_remove_bridge;
@@ -2008,11 +2073,70 @@ static int samsung_dsim_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
+static const struct mipi_dsi_host_ops samsung_dsim_ops;
+
+int samsung_dsim_cmd_tx_begin(struct mipi_dsi_host *host)
+{
+	struct samsung_dsim *dsi;
+	const struct samsung_dsim_plat_data *pdata;
+	int ret = 0;
+
+	if (!host || host->ops != &samsung_dsim_ops)
+		return 0;
+
+	dsi = host_to_dsi(host);
+	pdata = dsi->plat_data;
+
+	mutex_lock(&dsi->cmd_tx_lock);
+	WRITE_ONCE(dsi->cmd_tx_owner, current);
+
+	if (dsi->behind_mic && (dsi->state & DSIM_STATE_VIDOUT_AVAILABLE)) {
+		atomic_inc(&dsi->te_block);
+		if (dsi->te_gpio)
+			synchronize_irq(gpiod_to_irq(dsi->te_gpio));
+		if (pdata->host_ops && pdata->host_ops->wait_frame_done)
+			ret = pdata->host_ops->wait_frame_done(dsi);
+		if (ret) {
+			atomic_dec(&dsi->te_block);
+			WRITE_ONCE(dsi->cmd_tx_owner, NULL);
+			mutex_unlock(&dsi->cmd_tx_lock);
+			return ret;
+		}
+		dsi->cmd_tx_active = true;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(samsung_dsim_cmd_tx_begin);
+
+void samsung_dsim_cmd_tx_end(struct mipi_dsi_host *host)
+{
+	const struct samsung_dsim_plat_data *pdata;
+	struct samsung_dsim *dsi;
+
+	if (!host || host->ops != &samsung_dsim_ops)
+		return;
+
+	dsi = host_to_dsi(host);
+	pdata = dsi->plat_data;
+	if (dsi->cmd_tx_active) {
+		dsi->cmd_tx_active = false;
+		/* release held frames immediately instead of waiting for TE */
+		if (atomic_dec_and_test(&dsi->te_block) &&
+		    pdata->host_ops && pdata->host_ops->release_frames)
+			pdata->host_ops->release_frames(dsi);
+	}
+	WRITE_ONCE(dsi->cmd_tx_owner, NULL);
+	mutex_unlock(&dsi->cmd_tx_lock);
+}
+EXPORT_SYMBOL_GPL(samsung_dsim_cmd_tx_end);
+
 static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
 					  const struct mipi_dsi_msg *msg)
 {
 	struct samsung_dsim *dsi = host_to_dsi(host);
 	struct samsung_dsim_transfer xfer;
+	bool own_tx = false;
 	int ret;
 
 	if (!(dsi->state & DSIM_STATE_ENABLED))
@@ -2030,7 +2154,18 @@ static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
 	xfer.rx_payload = msg->rx_buf;
 	xfer.flags = msg->flags;
 
+	if (dsi->behind_mic && READ_ONCE(dsi->cmd_tx_owner) != current) {
+		ret = samsung_dsim_cmd_tx_begin(host);
+		if (ret)
+			return ret;
+		own_tx = true;
+	}
+
 	ret = samsung_dsim_transfer(dsi, &xfer);
+
+	if (own_tx)
+		samsung_dsim_cmd_tx_end(host);
+
 	return (ret < 0) ? ret : xfer.rx_done;
 }
 
@@ -2056,7 +2191,7 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
 	struct device *dev = dsi->dev;
 	struct device_node *node = dev->of_node;
 	u32 lane_polarities[5] = { 0 };
-	struct device_node *endpoint;
+	struct device_node *endpoint, *remote;
 	int i, nr_lanes, ret;
 
 	ret = samsung_dsim_of_read_u32(node, "samsung,pll-clock-frequency",
@@ -2082,6 +2217,13 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
 	if (ret < 0)
 		return ret;
 
+	if (dsi->plat_data->hw_type == DSIM_TYPE_EXYNOS5410) {
+		remote = of_graph_get_remote_node(node, 0, -1);
+		dsi->behind_mic =
+			of_device_is_compatible(remote, "samsung,exynos5420-mic");
+		of_node_put(remote);
+	}
+
 	endpoint = of_graph_get_endpoint_by_regs(node, 1, -1);
 	nr_lanes = of_property_count_u32_elems(endpoint, "data-lanes");
 	if (nr_lanes > 0 && nr_lanes <= 4) {
@@ -2097,6 +2239,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
 		if (lane_polarities[1])
 			dsi->swap_dn_dp_data = true;
 	}
+
+	of_node_put(endpoint);
 
 	return 0;
 }
@@ -2136,6 +2280,8 @@ int samsung_dsim_probe(struct platform_device *pdev)
 
 	init_completion(&dsi->completed);
 	spin_lock_init(&dsi->transfer_lock);
+	mutex_init(&dsi->cmd_tx_lock);
+	atomic_set(&dsi->te_block, 0);
 	INIT_LIST_HEAD(&dsi->transfer_list);
 
 	dsi->dsi_host.ops = &samsung_dsim_ops;
