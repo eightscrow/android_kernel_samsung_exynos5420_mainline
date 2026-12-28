@@ -27,6 +27,8 @@
 #define GATE_BUS_CPU		0x700
 #define GATE_SCLK_CPU		0x800
 #define CLKOUT_CMU_CPU		0xa00
+#define PWR_CTRL1		0x1020
+#define PWR_CTRL2		0x1024
 #define SRC_MASK_CPERI		0x4300
 #define GATE_IP_G2D		0x8800
 #define CPLL_LOCK		0x10020
@@ -159,6 +161,21 @@ enum exynos5x_plls {
 static void __iomem *reg_base;
 static enum exynos5x_soc exynos5x_soc;
 
+/* Bits of PWR_CTRL1 and PWR_CTRL2, as on the Exynos5250 */
+#define PWR_CTRL1_CORE2_DOWN_RATIO	(7 << 28)
+#define PWR_CTRL1_CORE1_DOWN_RATIO	(7 << 16)
+#define PWR_CTRL1_DIV2_DOWN_EN		(1 << 9)
+#define PWR_CTRL1_DIV1_DOWN_EN		(1 << 8)
+#define PWR_CTRL1_USE_CORES_WFE		(0xf << 4)
+#define PWR_CTRL1_USE_CORES_WFI		(0xf << 0)
+
+#define PWR_CTRL2_DIV2_UP_EN		(1 << 25)
+#define PWR_CTRL2_DIV1_UP_EN		(1 << 24)
+#define PWR_CTRL2_DUR_STANDBY2_VAL	(1 << 16)
+#define PWR_CTRL2_DUR_STANDBY1_VAL	(1 << 8)
+#define PWR_CTRL2_CORE2_UP_RATIO	(1 << 4)
+#define PWR_CTRL2_CORE1_UP_RATIO	(1 << 0)
+
 /*
  * list of controller registers to be saved and restored during a
  * suspend/resume cycle.
@@ -170,6 +187,8 @@ static const unsigned long exynos5x_clk_regs[] __initconst = {
 	GATE_BUS_CPU,
 	GATE_SCLK_CPU,
 	CLKOUT_CMU_CPU,
+	PWR_CTRL1,
+	PWR_CTRL2,
 	APLL_CON0,
 	KPLL_CON0,
 	CPLL_CON0,
@@ -1600,6 +1619,19 @@ static const struct of_device_id ext_clk_match[] __initconst = {
 	{ },
 };
 
+/* Divide the clock of a CPU cluster while all its cores wait */
+static void __init exynos5420_enable_idle_clock_down(void)
+{
+	writel(PWR_CTRL1_CORE2_DOWN_RATIO | PWR_CTRL1_CORE1_DOWN_RATIO |
+	       PWR_CTRL1_DIV2_DOWN_EN | PWR_CTRL1_DIV1_DOWN_EN |
+	       PWR_CTRL1_USE_CORES_WFE | PWR_CTRL1_USE_CORES_WFI,
+	       reg_base + PWR_CTRL1);
+	writel(PWR_CTRL2_DIV2_UP_EN | PWR_CTRL2_DIV1_UP_EN |
+	       PWR_CTRL2_DUR_STANDBY2_VAL | PWR_CTRL2_DUR_STANDBY1_VAL |
+	       PWR_CTRL2_CORE2_UP_RATIO | PWR_CTRL2_CORE1_UP_RATIO,
+	       reg_base + PWR_CTRL2);
+}
+
 /* register exynos5420 clocks */
 static void __init exynos5x_clk_init(struct device_node *np,
 		enum exynos5x_soc soc)
@@ -1674,6 +1706,9 @@ static void __init exynos5x_clk_init(struct device_node *np,
 		samsung_clk_register_cpu(ctx, exynos5800_cpu_clks,
 				ARRAY_SIZE(exynos5800_cpu_clks));
 	}
+
+	if (soc == EXYNOS5420)
+		exynos5420_enable_idle_clock_down();
 
 	samsung_clk_extended_sleep_init(reg_base,
 		exynos5x_clk_regs, ARRAY_SIZE(exynos5x_clk_regs),
