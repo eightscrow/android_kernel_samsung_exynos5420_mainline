@@ -3,6 +3,8 @@
 
 #include <linux/cleanup.h>
 #include <linux/err.h>
+#include <linux/fs_context.h>
+#include <linux/mount.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -11,6 +13,50 @@
 #include "panfrost_device.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
+
+/*
+ * Use a private tmpfs mount to request large pages, as v3d does. Large
+ * pages reduce MMU walks on the GPU and on devices importing the buffer.
+ */
+void panfrost_gem_init(struct panfrost_device *pfdev)
+{
+	struct file_system_type *type;
+	struct vfsmount *gemfs = NULL;
+	struct fs_context *fc;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
+		return;
+
+	type = get_fs_type("tmpfs");
+	if (!type)
+		return;
+
+	fc = fs_context_for_mount(type, SB_KERNMOUNT);
+	if (IS_ERR(fc))
+		return;
+
+	ret = vfs_parse_fs_string(fc, "source", "tmpfs");
+	if (!ret)
+		ret = vfs_parse_fs_string(fc, "huge", "within_size");
+	if (!ret) {
+		gemfs = fc_mount_longterm(fc);
+		ret = PTR_ERR_OR_ZERO(gemfs);
+	}
+	put_fs_context(fc);
+
+	if (ret) {
+		dev_warn(pfdev->dev, "No large pages: %d\n", ret);
+		return;
+	}
+	pfdev->gemfs = gemfs;
+}
+
+void panfrost_gem_fini(struct panfrost_device *pfdev)
+{
+	if (pfdev->gemfs)
+		kern_unmount(pfdev->gemfs);
+}
 
 #ifdef CONFIG_DEBUG_FS
 static void panfrost_gem_debugfs_bo_init(struct panfrost_gem_object *bo)
@@ -319,7 +365,7 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	if (flags & PANFROST_BO_HEAP)
 		size = roundup(size, SZ_2M);
 
-	shmem = drm_gem_shmem_create(dev, size);
+	shmem = drm_gem_shmem_create_with_mnt(dev, size, pfdev->gemfs);
 	if (IS_ERR(shmem))
 		return ERR_CAST(shmem);
 

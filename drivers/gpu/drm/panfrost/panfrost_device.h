@@ -157,6 +157,9 @@ struct panfrost_device {
 	struct panfrost_perfcnt *perfcnt;
 	bool profile_mode;
 
+	/* tmpfs mount that gives buffer objects large pages, or NULL */
+	struct vfsmount *gemfs;
+
 	struct mutex sched_lock;
 
 	struct {
