@@ -132,6 +132,12 @@ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
 	struct brcmf_if *ifp;
 	bool is_p2pdev;
 
+	if (emsg->datalen < sizeof(*ifevent)) {
+		bphy_err(drvr, "interface event too short (%u)\n",
+			 emsg->datalen);
+		return;
+	}
+
 	brcmf_dbg(EVENT, "action: %u ifidx: %u bsscfgidx: %u flags: %u role: %u\n",
 		  ifevent->action, ifevent->ifidx, ifevent->bsscfgidx,
 		  ifevent->flags, ifevent->role);
