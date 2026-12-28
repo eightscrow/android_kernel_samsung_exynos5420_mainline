@@ -589,12 +589,14 @@ static int register_fimc_lite_entity(struct fimc_md *fmd,
 	v4l2_set_subdev_hostdata(sd, ep);
 
 	ret = v4l2_device_register_subdev(&fmd->v4l2_dev, sd);
-	if (!ret)
-		fmd->fimc_lite[fimc_lite->index] = fimc_lite;
-	else
+	if (ret) {
 		v4l2_err(&fmd->v4l2_dev, "Failed to register FIMC.LITE%d\n",
 			 fimc_lite->index);
-	return ret;
+		return ret;
+	}
+
+	fmd->fimc_lite[fimc_lite->index] = fimc_lite;
+	return 0;
 }
 
 static int register_fimc_entity(struct fimc_md *fmd, struct fimc_dev *fimc)
@@ -887,12 +889,6 @@ static int __fimc_md_create_flite_source_links(struct fimc_md *fmd)
 					       sink, 0, 0);
 		if (ret)
 			break;
-		/* Link from FIMC-LITE to IS-ISP subdev */
-		sink = &fmd->fimc_is->isp.subdev.entity;
-		ret = media_create_pad_link(source, FLITE_SD_PAD_SOURCE_ISP,
-					       sink, 0, 0);
-		if (ret)
-			break;
 	}
 
 	return ret;
@@ -906,6 +902,19 @@ static int __fimc_md_create_fimc_is_links(struct fimc_md *fmd)
 	int i, ret;
 
 	source = &isp->subdev.entity;
+
+	for (i = 0; i < FIMC_LITE_MAX_DEVS; i++) {
+		struct fimc_lite *lite = fmd->fimc_lite[i];
+
+		if (!lite)
+			continue;
+
+		ret = media_create_pad_link(&lite->subdev.entity,
+					    FLITE_SD_PAD_SOURCE_ISP,
+					    source, 0, 0);
+		if (ret)
+			return ret;
+	}
 
 	for (i = 0; i < FIMC_MAX_DEVS; i++) {
 		if (fmd->fimc[i] == NULL)
@@ -1039,7 +1048,7 @@ static int fimc_md_create_links(struct fimc_md *fmd)
 	if (ret < 0)
 		return ret;
 
-	if (fmd->use_isp)
+	if (fmd->use_isp && fmd->fimc_is)
 		ret = __fimc_md_create_fimc_is_links(fmd);
 
 	return ret;
@@ -1474,6 +1483,18 @@ static int fimc_md_probe(struct platform_device *pdev)
 	ret = fimc_md_register_platform_entities(fmd, dev->of_node);
 	if (ret)
 		goto err_clk;
+
+	/* Sensor clocks need a runtime PM device even without a FIMC. */
+	if (!fmd->pmf) {
+		unsigned int i;
+
+		for (i = 0; i < FIMC_LITE_MAX_DEVS; i++) {
+			if (fmd->fimc_lite[i]) {
+				fmd->pmf = &fmd->fimc_lite[i]->pdev->dev;
+				break;
+			}
+		}
+	}
 
 	ret = fimc_md_register_sensor_entities(fmd);
 	if (ret)
