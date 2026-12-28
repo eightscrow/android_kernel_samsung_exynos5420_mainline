@@ -1865,8 +1865,11 @@ static int samsung_dsim_register_te_irq(struct samsung_dsim *dsi, struct device 
 	dsi->te_gpio = gpiod_get_optional(dev, "te", GPIOD_IN);
 	if (!dsi->te_gpio)
 		return 0;
-	else if (IS_ERR(dsi->te_gpio))
-		return dev_err_probe(dev, PTR_ERR(dsi->te_gpio), "failed to get te GPIO\n");
+	else if (IS_ERR(dsi->te_gpio)) {
+		ret = PTR_ERR(dsi->te_gpio);
+		dsi->te_gpio = NULL;
+		return dev_err_probe(dev, ret, "failed to get te GPIO\n");
+	}
 
 	te_gpio_irq = gpiod_to_irq(dsi->te_gpio);
 
@@ -1875,6 +1878,7 @@ static int samsung_dsim_register_te_irq(struct samsung_dsim *dsi, struct device 
 	if (ret) {
 		dev_err(dsi->dev, "request interrupt failed with %d\n", ret);
 		gpiod_put(dsi->te_gpio);
+		dsi->te_gpio = NULL;
 		return ret;
 	}
 
@@ -1886,6 +1890,7 @@ static void samsung_dsim_unregister_te_irq(struct samsung_dsim *dsi)
 	if (dsi->te_gpio) {
 		free_irq(gpiod_to_irq(dsi->te_gpio), dsi);
 		gpiod_put(dsi->te_gpio);
+		dsi->te_gpio = NULL;
 	}
 }
 
@@ -1979,8 +1984,7 @@ of_find_panel_or_bridge:
 	return 0;
 
 err_unregister_te_irq:
-	if (!(device->mode_flags & MIPI_DSI_MODE_VIDEO))
-		samsung_dsim_unregister_te_irq(dsi);
+	samsung_dsim_unregister_te_irq(dsi);
 err_remove_bridge:
 	drm_bridge_remove(&dsi->bridge);
 	return ret;

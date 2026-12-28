@@ -39,11 +39,14 @@ static int exynos_dsi_host_attach(struct samsung_dsim *dsim,
 	struct exynos_dsi *dsi = dsim->priv;
 	struct drm_encoder *encoder = &dsi->encoder;
 	struct drm_device *drm = encoder->dev;
+	int ret;
 
-	drm_bridge_attach(encoder, &dsim->bridge,
-			  list_first_entry_or_null(&encoder->bridge_chain,
-						   struct drm_bridge,
-						   chain_node), 0);
+	ret = drm_bridge_attach(encoder, &dsim->bridge,
+				list_first_entry_or_null(&encoder->bridge_chain,
+							 struct drm_bridge,
+							 chain_node), 0);
+	if (ret)
+		return ret;
 
 	mutex_lock(&drm->mode_config.mutex);
 
