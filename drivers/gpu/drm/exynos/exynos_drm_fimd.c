@@ -9,9 +9,11 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -89,6 +91,9 @@
 
 /* FIMD has totally five hardware windows. */
 #define WINDOWS_NR	5
+
+/* Output port of the RGB interface, as in exynos_drm_dpi.c */
+#define FIMD_PORT_RGB	3
 
 /* HW trigger flag on i80 panel. */
 #define I80_HW_TRG     (1 << 1)
@@ -186,6 +191,21 @@ struct fimd_context {
 	u32				vidout_con;
 	u32				i80ifcon;
 	bool				i80_if;
+	/*
+	 * The panel has a frame memory and starts every frame on the RGB
+	 * interface with TE. While no TE comes, the frames run free at the
+	 * pixel clock.
+	 */
+	bool				te_start;
+	bool				rgb_hw;
+	bool				rgb_held;	/* for a DSI command */
+	spinlock_t			rgb_lock;
+	atomic_t			rgb_frames;
+	int				rgb_update_frames;
+	bool				rgb_update_pending;
+	struct timer_list		rgb_te_timer;
+	wait_queue_head_t		rgb_done_wq;
+	bool				has_mic;	/* the output goes there */
 	bool				suspended;
 	bool				dp_clk_enabled;
 	wait_queue_head_t		wait_vsync_queue;
@@ -300,6 +320,10 @@ static void fimd_disable_vblank(struct exynos_drm_crtc *crtc)
 		return;
 
 	if (test_and_clear_bit(0, &ctx->irq_flags)) {
+		/* the updates count the frames also without vblank */
+		if (ctx->te_start)
+			return;
+
 		val = readl(ctx->regs + VIDINTCON0);
 
 		val &= ~VIDINTCON0_INT_ENABLE;
@@ -456,11 +480,57 @@ static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
 	return 0;
 }
 
+/* RGB timing generator without HW trigger: frames at the pixel clock rate */
+static void __fimd_rgb_free_run(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	u32 val;
+
+	lockdep_assert_held(&ctx->rgb_lock);
+
+	timer_delete(&ctx->rgb_te_timer);
+	val = readl(timing_base + TRIGCON);
+	val &= ~(SWTRGCMD_ENABLE | HWTRIGEN_PER_ENABLE | HWTRGEN_ENABLE |
+		 HWTRGMASK_ENABLE);
+	val |= TRGMODE_ENABLE;
+	writel(val, timing_base + TRIGCON);
+	ctx->rgb_hw = false;
+}
+
+static void fimd_rgb_free_run(struct fimd_context *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->rgb_lock, flags);
+	__fimd_rgb_free_run(ctx);
+	spin_unlock_irqrestore(&ctx->rgb_lock, flags);
+}
+
+/* a panel that lost TE (TCON reset) must not hold up a page flip */
+static void fimd_rgb_te_timeout(struct timer_list *t)
+{
+	struct fimd_context *ctx = timer_container_of(ctx, t, rgb_te_timer);
+
+	guard(spinlock_irqsave)(&ctx->rgb_lock);
+
+	/* fimd_wait_frame_done() came first: fimd_release_frames() rearms */
+	if (ctx->suspended || ctx->rgb_held)
+		return;
+
+	dev_dbg(ctx->dev, "no TE, frames run free\n");
+	__fimd_rgb_free_run(ctx);
+}
+
 static void fimd_setup_trigger(struct fimd_context *ctx)
 {
 	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
 	u32 trg_type = ctx->driver_data->trg_type;
 	u32 val = readl(timing_base + TRIGCON);
+
+	if (ctx->te_start) {
+		fimd_rgb_free_run(ctx);
+		return;
+	}
 
 	val &= ~(TRGMODE_ENABLE);
 
@@ -554,14 +624,12 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
 		return;
 	}
 
-	/* TODO: When MIC is enabled for display path, the lcdblk_mic_bypass
-	 * bit should be cleared.
-	 */
 	if (driver_data->has_mic_bypass && ctx->sysreg &&
 	    regmap_update_bits(ctx->sysreg,
 				driver_data->lcdblk_offset,
 				0x1 << driver_data->lcdblk_mic_bypass_shift,
-				0x1 << driver_data->lcdblk_mic_bypass_shift)) {
+				(ctx->has_mic ? 0 : 0x1) <<
+					driver_data->lcdblk_mic_bypass_shift)) {
 		DRM_DEV_ERROR(ctx->dev,
 			      "Failed to update sysreg for bypass mic.\n");
 		return;
@@ -575,6 +643,15 @@ static void fimd_commit(struct exynos_drm_crtc *crtc)
 	writel(val, ctx->regs + driver_data->timing_base + VIDTCON2);
 
 	fimd_setup_trigger(ctx);
+
+	if (ctx->te_start) {
+		/* count every frame when its last line has been sent */
+		val = readl(ctx->regs + VIDINTCON0);
+		val &= ~(VIDINTCON0_FRAMESEL0_MASK | VIDINTCON0_FRAMESEL1_MASK);
+		writel(val | VIDINTCON0_FRAMESEL0_FRONTPORCH |
+		       VIDINTCON0_INT_FRAME | VIDINTCON0_INT_ENABLE,
+		       ctx->regs + VIDINTCON0);
+	}
 
 	/*
 	 * fields of register with prefix '_F' would be updated
@@ -764,16 +841,18 @@ static void fimd_win_set_colkey(struct fimd_context *ctx, unsigned int win)
 }
 
 /**
- * fimd_shadow_protect_win() - disable updating values from shadow registers at vsync
+ * fimd_shadow_protect() - disable updating values from shadow registers at vsync
  *
  * @ctx: local driver data
- * @win: window to protect registers for
  * @protect: 1 to protect (disable updates)
+ *
+ * One write for all windows: a frame that starts between two writes would
+ * show some windows of the new update and some of the old one.
  */
-static void fimd_shadow_protect_win(struct fimd_context *ctx,
-				    unsigned int win, bool protect)
+static void fimd_shadow_protect(struct fimd_context *ctx, bool protect)
 {
-	u32 reg, bits, val;
+	u32 reg, bits = 0, val;
+	int win;
 
 	/*
 	 * SHADOWCON/PRTCON register is used for enabling timing.
@@ -787,7 +866,8 @@ static void fimd_shadow_protect_win(struct fimd_context *ctx,
 
 	if (ctx->driver_data->has_shadowcon) {
 		reg = SHADOWCON;
-		bits = SHADOWCON_WINx_PROTECT(win);
+		for (win = 0; win < WINDOWS_NR; win++)
+			bits |= SHADOWCON_WINx_PROTECT(win);
 	} else {
 		reg = PRTCON;
 		bits = PRTCON_PROTECT;
@@ -801,28 +881,102 @@ static void fimd_shadow_protect_win(struct fimd_context *ctx,
 	writel(val, ctx->regs + reg);
 }
 
+/* Has a frame started since the last fimd_atomic_flush()? */
+static bool fimd_rgb_update_latched(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	int frames = atomic_read(&ctx->rgb_frames) - ctx->rgb_update_frames;
+
+	/* the first frame done can belong to a frame older than the update */
+	return frames > 1 ||
+	       (frames == 1 &&
+		(readl(timing_base + VIDCON1) & VIDCON1_VSTATUS_MASK) ==
+		VIDCON1_VSTATUS_ACTIVE);
+}
+
+/*
+ * An update completes with the frame that is being sent, but the windows take
+ * it when the next frame starts. If they were protected again at that moment,
+ * the frame would read buffers that the completed update has released.
+ */
+static void fimd_rgb_wait_update(struct fimd_context *ctx)
+{
+	bool latched;
+
+	if (!ctx->rgb_update_pending)
+		return;
+
+	/* the frame that was being sent; without TE they run free after 100 ms */
+	wait_event_timeout(ctx->rgb_done_wq,
+			   atomic_read(&ctx->rgb_frames) - ctx->rgb_update_frames > 0 ||
+			   ctx->suspended, msecs_to_jiffies(150));
+	/* switched off in the meantime: no frame, and no clock for a register */
+	if (ctx->suspended) {
+		ctx->rgb_update_pending = false;
+		return;
+	}
+
+	/* Wait for the next frame to latch the update. */
+	if (read_poll_timeout(fimd_rgb_update_latched, latched, latched,
+			      100, 150 * USEC_PER_MSEC, false, ctx))
+		dev_warn_ratelimited(ctx->dev, "no frame took the last update\n");
+	ctx->rgb_update_pending = false;
+}
+
 static void fimd_atomic_begin(struct exynos_drm_crtc *crtc)
 {
 	struct fimd_context *ctx = crtc->ctx;
-	int i;
 
 	if (ctx->suspended)
 		return;
 
-	for (i = 0; i < WINDOWS_NR; i++)
-		fimd_shadow_protect_win(ctx, i, true);
+	fimd_rgb_wait_update(ctx);
+	fimd_shadow_protect(ctx, true);
+}
+
+/*
+ * Let the TE signal start the frames. HWTRGMASK_ENABLE passes the trigger,
+ * so clearing it (fimd_wait_frame_done()) holds the next frame.
+ */
+static void fimd_rgb_te(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	u32 val, hw;
+
+	guard(spinlock_irqsave)(&ctx->rgb_lock);
+
+	if (ctx->suspended)
+		return;
+
+	mod_timer(&ctx->rgb_te_timer, jiffies + msecs_to_jiffies(100));
+	val = readl(timing_base + TRIGCON);
+	hw = val & ~(TRGMODE_ENABLE | SWTRGCMD_ENABLE);
+	hw |= HWTRIGEN_PER_ENABLE | HWTRGEN_ENABLE | HWTRGMASK_ENABLE;
+	if (hw != val)
+		writel(hw, timing_base + TRIGCON);
+	ctx->rgb_hw = true;
 }
 
 static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
 {
 	struct fimd_context *ctx = crtc->ctx;
-	int i;
 
 	if (ctx->suspended)
 		return;
 
-	for (i = 0; i < WINDOWS_NR; i++)
-		fimd_shadow_protect_win(ctx, i, false);
+	fimd_shadow_protect(ctx, false);
+
+	if (ctx->te_start) {
+		unsigned long flags;
+		int frames;
+
+		/* a frame done that is not handled yet is older as well */
+		spin_lock_irqsave(&ctx->rgb_lock, flags);
+		frames = !!(readl(ctx->regs + VIDINTCON1) & VIDINTCON1_INT_FRAME);
+		ctx->rgb_update_frames = frames + atomic_read(&ctx->rgb_frames);
+		spin_unlock_irqrestore(&ctx->rgb_lock, flags);
+		ctx->rgb_update_pending = true;
+	}
 
 	exynos_crtc_handle_event(crtc);
 }
@@ -944,12 +1098,14 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
 	if (!ctx->suspended)
 		return;
 
-	ctx->suspended = false;
-
 	if (pm_runtime_resume_and_get(ctx->dev) < 0) {
 		dev_warn(ctx->dev, "failed to enable FIMD device.\n");
 		return;
 	}
+
+	ctx->suspended = false;
+	ctx->rgb_update_pending = false;
+	ctx->rgb_held = false;
 
 	/* if vblank was enabled status, enable it again. */
 	if (test_and_clear_bit(0, &ctx->irq_flags))
@@ -974,14 +1130,22 @@ static void fimd_atomic_disable(struct exynos_drm_crtc *crtc)
 	for (i = 0; i < WINDOWS_NR; i++)
 		fimd_disable_plane(crtc, &ctx->planes[i]);
 
+	/* the panel, and with it TE, is already off */
+	if (ctx->te_start)
+		fimd_rgb_free_run(ctx);
+
 	fimd_enable_vblank(crtc);
 	fimd_wait_for_vblank(crtc);
 	fimd_disable_vblank(crtc);
 
 	writel(0, ctx->regs + VIDCON0);
 
+	/* a TE that comes from here on must not touch the registers */
+	scoped_guard(spinlock_irqsave, &ctx->rgb_lock)
+		ctx->suspended = true;
+	timer_delete_sync(&ctx->rgb_te_timer);
 	pm_runtime_put_sync(ctx->dev);
-	ctx->suspended = true;
+	wake_up_all(&ctx->rgb_done_wq);
 }
 
 static void fimd_trigger(struct device *dev)
@@ -1021,6 +1185,12 @@ static void fimd_te_handler(struct exynos_drm_crtc *crtc)
 	/* Checks the crtc is detached already from encoder */
 	if (!ctx->drm_dev)
 		return;
+
+	/* Here TE is the start of a frame, vblank comes at the end of it. */
+	if (ctx->te_start) {
+		fimd_rgb_te(ctx);
+		return;
+	}
 
 	if (trg_type == I80_HW_TRG)
 		goto out;
@@ -1068,6 +1238,58 @@ static void fimd_dp_clock_enable(struct exynos_drm_clk *clk, bool enable)
 		pm_runtime_put(ctx->dev);
 }
 
+/*
+ * Wait for the end of the frame being sent. With the hardware trigger, also
+ * hold the frames after it until fimd_release_frames(). A frame takes less
+ * than one TE period, so without a frame-done within the timeout none was
+ * on its way.
+ */
+static int fimd_wait_frame_done(struct exynos_drm_crtc *crtc)
+{
+	struct fimd_context *ctx = crtc->ctx;
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	unsigned long flags;
+	int frames;
+
+	if (!ctx->te_start || ctx->suspended)
+		return 0;
+
+	spin_lock_irqsave(&ctx->rgb_lock, flags);
+	/* TE is not passed on until the release, so it cannot be missed */
+	ctx->rgb_held = true;
+	timer_delete(&ctx->rgb_te_timer);
+	if (ctx->rgb_hw)
+		writel(readl(timing_base + TRIGCON) & ~HWTRGMASK_ENABLE,
+		       timing_base + TRIGCON);
+	frames = atomic_read(&ctx->rgb_frames);
+	spin_unlock_irqrestore(&ctx->rgb_lock, flags);
+
+	wait_event_timeout(ctx->rgb_done_wq,
+			   atomic_read(&ctx->rgb_frames) != frames ||
+			   ctx->suspended, msecs_to_jiffies(25));
+	return 0;
+}
+
+/* Let the frames held by fimd_wait_frame_done() start again. */
+static void fimd_release_frames(struct exynos_drm_crtc *crtc)
+{
+	struct fimd_context *ctx = crtc->ctx;
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	unsigned long flags;
+
+	if (!ctx->te_start || ctx->suspended)
+		return;
+
+	spin_lock_irqsave(&ctx->rgb_lock, flags);
+	ctx->rgb_held = false;
+	if (ctx->rgb_hw) {
+		mod_timer(&ctx->rgb_te_timer, jiffies + msecs_to_jiffies(100));
+		writel(readl(timing_base + TRIGCON) | HWTRGMASK_ENABLE,
+		       timing_base + TRIGCON);
+	}
+	spin_unlock_irqrestore(&ctx->rgb_lock, flags);
+}
+
 static const struct exynos_drm_crtc_ops fimd_crtc_ops = {
 	.atomic_enable = fimd_atomic_enable,
 	.atomic_disable = fimd_atomic_disable,
@@ -1079,6 +1301,8 @@ static const struct exynos_drm_crtc_ops fimd_crtc_ops = {
 	.atomic_flush = fimd_atomic_flush,
 	.atomic_check = fimd_atomic_check,
 	.te_handler = fimd_te_handler,
+	.wait_frame_done = fimd_wait_frame_done,
+	.release_frames = fimd_release_frames,
 };
 
 static irqreturn_t fimd_irq_handler(int irq, void *dev_id)
@@ -1086,15 +1310,23 @@ static irqreturn_t fimd_irq_handler(int irq, void *dev_id)
 	struct fimd_context *ctx = (struct fimd_context *)dev_id;
 	u32 val, clear_bit;
 
-	val = readl(ctx->regs + VIDINTCON1);
-
 	clear_bit = ctx->i80_if ? VIDINTCON1_INT_I80 : VIDINTCON1_INT_FRAME;
+
+	/* fimd_atomic_flush() counts the frames that are done from both */
+	spin_lock(&ctx->rgb_lock);
+	val = readl(ctx->regs + VIDINTCON1);
 	if (val & clear_bit)
 		writel(clear_bit, ctx->regs + VIDINTCON1);
+	if (ctx->te_start && (val & clear_bit))
+		atomic_inc(&ctx->rgb_frames);
+	spin_unlock(&ctx->rgb_lock);
 
 	/* check the crtc is detached already from encoder */
 	if (!ctx->drm_dev)
 		goto out;
+
+	if (ctx->te_start)
+		wake_up_all(&ctx->rgb_done_wq);
 
 	if (!ctx->i80_if)
 		drm_crtc_handle_vblank(&ctx->crtc->base);
@@ -1189,7 +1421,7 @@ static int fimd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct fimd_context *ctx;
-	struct device_node *i80_if_timings;
+	struct device_node *i80_if_timings, *remote;
 	int ret;
 
 	if (!dev->of_node)
@@ -1203,10 +1435,20 @@ static int fimd_probe(struct platform_device *pdev)
 	ctx->suspended = true;
 	ctx->driver_data = of_device_get_match_data(dev);
 
+
 	if (of_property_read_bool(dev->of_node, "samsung,invert-vden"))
 		ctx->vidcon1 |= VIDCON1_INV_VDEN;
 	if (of_property_read_bool(dev->of_node, "samsung,invert-vclk"))
 		ctx->vidcon1 |= VIDCON1_INV_VCLK;
+
+	remote = of_graph_get_remote_node(dev->of_node, FIMD_PORT_RGB, -1);
+	ctx->has_mic = of_device_is_compatible(remote, "samsung,exynos5420-mic");
+	of_node_put(remote);
+
+	ctx->te_start = of_property_read_bool(dev->of_node, "samsung,te-start");
+	/* as in the vendor kernel, the clock also runs between the frames */
+	if (ctx->te_start)
+		ctx->vidcon0 |= VIDCON0_VLCKFREE;
 
 	i80_if_timings = of_get_child_by_name(dev->of_node, "i80-if-timings");
 	if (i80_if_timings) {
@@ -1273,13 +1515,19 @@ static int fimd_probe(struct platform_device *pdev)
 	}
 
 	init_waitqueue_head(&ctx->wait_vsync_queue);
+	init_waitqueue_head(&ctx->rgb_done_wq);
+	spin_lock_init(&ctx->rgb_lock);
+	timer_setup(&ctx->rgb_te_timer, fimd_rgb_te_timeout, 0);
 	atomic_set(&ctx->wait_vsync_event, 0);
 
 	platform_set_drvdata(pdev, ctx);
 
-	ctx->encoder = exynos_dpi_probe(dev);
-	if (IS_ERR(ctx->encoder))
-		return PTR_ERR(ctx->encoder);
+	/* with the MIC the panel is behind the DSI host */
+	if (!ctx->has_mic) {
+		ctx->encoder = exynos_dpi_probe(dev);
+		if (IS_ERR(ctx->encoder))
+			return PTR_ERR(ctx->encoder);
+	}
 
 	pm_runtime_enable(dev);
 

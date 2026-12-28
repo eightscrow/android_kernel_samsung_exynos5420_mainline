@@ -151,6 +151,8 @@ struct exynos_drm_crtc_ops {
 			      struct exynos_drm_plane *plane);
 	void (*atomic_flush)(struct exynos_drm_crtc *crtc);
 	void (*te_handler)(struct exynos_drm_crtc *crtc);
+	int (*wait_frame_done)(struct exynos_drm_crtc *crtc);
+	void (*release_frames)(struct exynos_drm_crtc *crtc);
 };
 
 struct exynos_drm_clk {

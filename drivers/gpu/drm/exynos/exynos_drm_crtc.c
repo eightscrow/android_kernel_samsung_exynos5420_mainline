@@ -238,3 +238,20 @@ void exynos_drm_crtc_te_handler(struct drm_crtc *crtc)
 	if (exynos_crtc->ops->te_handler)
 		exynos_crtc->ops->te_handler(exynos_crtc);
 }
+
+void exynos_drm_crtc_release_frames(struct drm_crtc *crtc)
+{
+	struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
+
+	if (exynos_crtc->ops->release_frames)
+		exynos_crtc->ops->release_frames(exynos_crtc);
+}
+
+int exynos_drm_crtc_wait_frame_done(struct drm_crtc *crtc)
+{
+	struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
+
+	if (exynos_crtc->ops->wait_frame_done)
+		return exynos_crtc->ops->wait_frame_done(exynos_crtc);
+	return 0;
+}

@@ -33,6 +33,8 @@ int exynos_drm_set_possible_crtcs(struct drm_encoder *encoder,
  * signal.
  */
 void exynos_drm_crtc_te_handler(struct drm_crtc *crtc);
+int exynos_drm_crtc_wait_frame_done(struct drm_crtc *crtc);
+void exynos_drm_crtc_release_frames(struct drm_crtc *crtc);
 
 void exynos_crtc_handle_event(struct exynos_drm_crtc *exynos_crtc);
 

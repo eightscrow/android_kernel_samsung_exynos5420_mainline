@@ -33,6 +33,25 @@ static irqreturn_t exynos_dsi_te_irq_handler(struct samsung_dsim *dsim)
 	return IRQ_HANDLED;
 }
 
+static int exynos_dsi_wait_frame_done(struct samsung_dsim *dsim)
+{
+	struct exynos_dsi *dsi = dsim->priv;
+	struct drm_encoder *encoder = &dsi->encoder;
+
+	if ((dsim->state & DSIM_STATE_VIDOUT_AVAILABLE) && encoder->crtc)
+		return exynos_drm_crtc_wait_frame_done(encoder->crtc);
+	return 0;
+}
+
+static void exynos_dsi_release_frames(struct samsung_dsim *dsim)
+{
+	struct exynos_dsi *dsi = dsim->priv;
+	struct drm_encoder *encoder = &dsi->encoder;
+
+	if ((dsim->state & DSIM_STATE_VIDOUT_AVAILABLE) && encoder->crtc)
+		exynos_drm_crtc_release_frames(encoder->crtc);
+}
+
 static int exynos_dsi_host_attach(struct samsung_dsim *dsim,
 				  struct mipi_dsi_device *device)
 {
@@ -130,6 +149,8 @@ static const struct samsung_dsim_host_ops exynos_dsi_exynos_host_ops = {
 	.attach = exynos_dsi_host_attach,
 	.detach = exynos_dsi_host_detach,
 	.te_irq_handler = exynos_dsi_te_irq_handler,
+	.wait_frame_done = exynos_dsi_wait_frame_done,
+	.release_frames = exynos_dsi_release_frames,
 };
 
 static const struct samsung_dsim_plat_data exynos3250_dsi_pdata = {
