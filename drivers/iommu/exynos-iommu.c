@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <linux/soc/samsung/exynos-sysmmu.h>
 
 #include "dma-iommu.h"
 #include "iommu-pages.h"
@@ -161,6 +162,21 @@ static u32 lv2ent_offset(sysmmu_iova_t iova)
 #define REG_AW_FAULT_ADDR	0x028
 #define REG_AR_FAULT_ADDR	0x02C
 #define REG_DEFAULT_SLAVE_ADDR	0x030
+
+/* v3.3 registers: translation buffers with an address range of their own */
+#define REG_PB_INFO		0x400
+#define REG_PB_LMM		0x404
+#define REG_PB_INDICATE		0x408
+#define REG_PB_CFG		0x40C
+#define REG_PB_START_ADDR	0x410
+#define REG_PB_END_ADDR		0x414
+
+#define PB_INFO_NUM(reg)	((reg) & 0xFF)
+#define PB_CFG_TLB_UPDATE	BIT(16)
+#define PB_CFG_ASCENDING	BIT(12)
+#define PB_CFG_ENABLE		BIT(0)
+
+#define SYSMMU_MAX_STREAMS	3
 
 /* v5.x registers */
 #define REG_V5_FAULT_AR_VA	0x070
@@ -303,6 +319,11 @@ struct sysmmu_drvdata {
 
 	struct iommu_device iommu;	/* IOMMU core handle */
 	const struct sysmmu_variant *variant; /* version specific data */
+
+	/* v3.3: address ranges with a translation buffer of their own */
+	struct exynos_sysmmu_stream streams[SYSMMU_MAX_STREAMS];
+	bool defer_flush;		/* flush with the next stream update */
+	bool flush_pending;
 
 	/* v7 fields */
 	bool has_vcr;			/* virtual machine control register */
@@ -656,6 +677,9 @@ static void __sysmmu_enable(struct sysmmu_drvdata *data)
 	__sysmmu_init_config(data);
 	__sysmmu_set_ptbase(data, data->pgtable);
 	__sysmmu_enable_vid(data);
+	memset(data->streams, 0, sizeof(data->streams));
+	data->defer_flush = false;
+	data->flush_pending = false;
 	writel(CTRL_ENABLE, data->sfrbase + REG_MMU_CTRL);
 	data->active = true;
 	spin_unlock_irqrestore(&data->lock, flags);
@@ -685,6 +709,10 @@ static void sysmmu_invalidate(struct sysmmu_drvdata *data,
 	if (!data->active)
 		goto unlock;
 
+	if (scope == SYSMMU_INVALIDATE_DOMAIN && data->defer_flush) {
+		data->flush_pending = true;
+		goto unlock;
+	}
 	if (scope == SYSMMU_INVALIDATE_WALK && data->version < MAKE_MMU_VER(3, 3))
 		goto unlock;
 
@@ -717,6 +745,142 @@ disable_clock:
 unlock:
 	spin_unlock_irqrestore(&data->lock, flags);
 }
+
+/*
+ * The buffers can be divided in several ways, numbered by the LMM register.
+ * Return the number of buffers in division @lmm, 0 if there is no such one.
+ */
+static unsigned int sysmmu_pb_parts(unsigned int num_pb, unsigned int lmm)
+{
+	static const u8 parts3[] = { 3, 2 };
+	static const u8 parts4[] = { 4, 3, 2, 1 };
+	static const u8 parts6[] = { 6, 5, 4, 3, 3, 2 };
+
+	switch (num_pb) {
+	case 3:
+		return lmm < ARRAY_SIZE(parts3) ? parts3[lmm] : 0;
+	case 4:
+		return lmm < ARRAY_SIZE(parts4) ? parts4[lmm] : 0;
+	case 6:
+		return lmm < ARRAY_SIZE(parts6) ? parts6[lmm] : 0;
+	default:
+		return 0;
+	}
+}
+
+/* the coarsest division with at least @num buffers */
+static int sysmmu_pb_division(unsigned int num_pb, unsigned int num)
+{
+	int lmm = num_pb;
+
+	while (--lmm >= 0)
+		if (sysmmu_pb_parts(num_pb, lmm) >= max(num, 1U))
+			return lmm;
+
+	return -EINVAL;
+}
+
+static int __sysmmu_set_streams(struct sysmmu_drvdata *data,
+				const struct exynos_sysmmu_stream *streams,
+				unsigned int num)
+{
+	unsigned int num_pb = PB_INFO_NUM(readl(data->sfrbase + REG_PB_INFO));
+	int lmm = sysmmu_pb_division(num_pb, num);
+	unsigned int i, parts;
+
+	if (lmm < 0)
+		return lmm;
+	if (!sysmmu_block(data)) {
+		/* flushing unblocked is better than a stale translation */
+		if (data->flush_pending)
+			__sysmmu_tlb_invalidate(data);
+		return -EBUSY;
+	}
+
+	/*
+	 * Only the buffers of the division in use exist. Selecting another one
+	 * is a bus error: the Cortex-A15 only notes it, the Cortex-A7 takes an
+	 * asynchronous abort.
+	 */
+	parts = sysmmu_pb_parts(num_pb, readl(data->sfrbase + REG_PB_LMM));
+	for (i = 0; i < parts; i++) {
+		writel(i, data->sfrbase + REG_PB_INDICATE);
+		writel(0, data->sfrbase + REG_PB_CFG);
+	}
+	__sysmmu_tlb_invalidate(data);
+	writel(lmm, data->sfrbase + REG_PB_LMM);
+
+	parts = sysmmu_pb_parts(num_pb, lmm);
+	for (i = 0; i < parts; i++) {
+		writel(i, data->sfrbase + REG_PB_INDICATE);
+		if (i >= num || !streams[i].size) {
+			writel(0, data->sfrbase + REG_PB_CFG);
+			continue;
+		}
+		writel(streams[i].start, data->sfrbase + REG_PB_START_ADDR);
+		writel(streams[i].start + streams[i].size - 1,
+		       data->sfrbase + REG_PB_END_ADDR);
+		writel(PB_CFG_TLB_UPDATE | PB_CFG_ASCENDING | PB_CFG_ENABLE,
+		       data->sfrbase + REG_PB_CFG);
+	}
+	sysmmu_unblock(data);
+
+	memcpy(data->streams, streams, num * sizeof(*streams));
+	data->defer_flush = true;
+	data->flush_pending = false;
+	return 0;
+}
+
+/**
+ * exynos_sysmmu_set_streams - give address ranges their own translation buffer
+ * @master: device behind the SysMMU
+ * @index: number of the SysMMU in the "iommus" property of @master
+ * @streams: ranges that @master reads in ascending order; unused if size is 0
+ * @num: number of ranges
+ *
+ * Without this all streams of a master share one TLB. A change flushes the
+ * TLB, so call it while @master is not reading. Only System MMU v3.3 has the
+ * buffers; others are left alone. May be called from interrupt context, with
+ * @master powered.
+ *
+ * After the first call an unmap in the domain no longer flushes this SysMMU,
+ * since that would stall @master while it reads. The next call does, so
+ * @master must only read, and must call this before it reads a new buffer,
+ * also when the ranges stay the same.
+ *
+ * Return: 0, or -EBUSY if the SysMMU did not stop and nothing was changed.
+ */
+int exynos_sysmmu_set_streams(struct device *master, unsigned int index,
+			      const struct exynos_sysmmu_stream *streams,
+			      unsigned int num)
+{
+	struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
+	struct sysmmu_drvdata *data;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!owner || num > SYSMMU_MAX_STREAMS)
+		return -EINVAL;
+
+	list_for_each_entry(data, &owner->controllers, owner_node) {
+		if (index--)
+			continue;
+
+		spin_lock_irqsave(&data->lock, flags);
+		if (data->active && data->version == MAKE_MMU_VER(3, 3) &&
+		    (data->flush_pending ||
+		     memcmp(data->streams, streams, num * sizeof(*streams)))) {
+			clk_enable(data->clk_master);
+			ret = __sysmmu_set_streams(data, streams, num);
+			clk_disable(data->clk_master);
+		}
+		spin_unlock_irqrestore(&data->lock, flags);
+		break;
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_sysmmu_set_streams);
 
 static const struct iommu_ops exynos_iommu_ops;
 
