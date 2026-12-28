@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos-sysmmu.h>
 
 #include <video/of_display_timing.h>
 #include <video/of_videomode.h>
@@ -116,6 +117,7 @@ struct fimd_driver_data {
 	unsigned int has_hw_trigger:1;
 	unsigned int has_trigger_per_te:1;
 	unsigned int has_bgr_support:1;
+	unsigned int has_two_masters:1;
 };
 
 static struct fimd_driver_data s3c64xx_fimd_driver_data = {
@@ -172,6 +174,7 @@ static struct fimd_driver_data exynos5420_fimd_driver_data = {
 	.has_mic_bypass = 1,
 	.has_dp_clk = 1,
 	.has_bgr_support = 1,
+	.has_two_masters = 1,
 };
 
 struct fimd_context {
@@ -205,6 +208,11 @@ struct fimd_context {
 	bool				rgb_update_pending;
 	struct timer_list		rgb_te_timer;
 	wait_queue_head_t		rgb_done_wq;
+	/* what each window scans out, for the SysMMUs of the two AXI masters */
+	struct exynos_sysmmu_stream	win_streams[WINDOWS_NR];
+	struct exynos_sysmmu_stream	streams[WINDOWS_NR];
+	spinlock_t			stream_lock;
+	bool				streams_pending;
 	bool				has_mic;	/* the output goes there */
 	bool				suspended;
 	bool				dp_clk_enabled;
@@ -957,6 +965,43 @@ static void fimd_rgb_te(struct fimd_context *ctx)
 	ctx->rgb_hw = true;
 }
 
+/*
+ * Give every window its own translation buffers. Changing them flushes the
+ * SysMMU, which empties the window FIFOs while lines are being fetched, so
+ * a change during a frame waits for the frame-done interrupt.
+ */
+static void fimd_set_streams(struct fimd_context *ctx)
+{
+	/* windows 0 and 4 use AXI master 0, windows 1 to 3 master 1 */
+	struct exynos_sysmmu_stream m0[] = { ctx->streams[0], ctx->streams[4] };
+	int ret0, ret1;
+
+	lockdep_assert_held(&ctx->stream_lock);
+
+	ret0 = exynos_sysmmu_set_streams(ctx->dev, 0, m0, ARRAY_SIZE(m0));
+	ret1 = exynos_sysmmu_set_streams(ctx->dev, 1, &ctx->streams[1], 3);
+	/* a SysMMU that did not stop: again after the next frame */
+	ctx->streams_pending = ret0 == -EBUSY || ret1 == -EBUSY;
+}
+
+static void fimd_update_streams(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	unsigned long flags;
+
+	if (!ctx->driver_data->has_two_masters)
+		return;
+
+	spin_lock_irqsave(&ctx->stream_lock, flags);
+	memcpy(ctx->streams, ctx->win_streams, sizeof(ctx->streams));
+	if ((readl(timing_base + VIDCON1) & VIDCON1_VSTATUS_MASK) ==
+	    VIDCON1_VSTATUS_ACTIVE)
+		ctx->streams_pending = true;
+	else
+		fimd_set_streams(ctx);
+	spin_unlock_irqrestore(&ctx->stream_lock, flags);
+}
+
 static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
 {
 	struct fimd_context *ctx = crtc->ctx;
@@ -964,6 +1009,8 @@ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
 	if (ctx->suspended)
 		return;
 
+	/* first, so that no frame reads the new buffers with old translations */
+	fimd_update_streams(ctx);
 	fimd_shadow_protect(ctx, false);
 
 	if (ctx->te_start) {
@@ -1010,6 +1057,9 @@ static void fimd_update_plane(struct exynos_drm_crtc *crtc,
 	size = pitch * state->crtc.h;
 	val = (unsigned long)(dma_addr + size);
 	writel(val, ctx->regs + VIDWx_BUF_END(win, 0));
+
+	ctx->win_streams[win].start = dma_addr;
+	ctx->win_streams[win].size = size;
 
 	DRM_DEV_DEBUG_KMS(ctx->dev,
 			  "start addr = 0x%lx, end addr = 0x%lx, size = 0x%lx\n",
@@ -1086,6 +1136,7 @@ static void fimd_disable_plane(struct exynos_drm_crtc *crtc,
 		return;
 
 	fimd_enable_video_output(ctx, win, false);
+	ctx->win_streams[win].size = 0;
 
 	if (ctx->driver_data->has_shadowcon)
 		fimd_enable_shadow_channel_path(ctx, win, false);
@@ -1106,6 +1157,7 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
 	ctx->suspended = false;
 	ctx->rgb_update_pending = false;
 	ctx->rgb_held = false;
+	ctx->streams_pending = false;
 
 	/* if vblank was enabled status, enable it again. */
 	if (test_and_clear_bit(0, &ctx->irq_flags))
@@ -1325,6 +1377,13 @@ static irqreturn_t fimd_irq_handler(int irq, void *dev_id)
 	if (!ctx->drm_dev)
 		goto out;
 
+	if (ctx->driver_data->has_two_masters) {
+		spin_lock(&ctx->stream_lock);
+		if (ctx->streams_pending && !ctx->suspended)
+			fimd_set_streams(ctx);
+		spin_unlock(&ctx->stream_lock);
+	}
+
 	if (ctx->te_start)
 		wake_up_all(&ctx->rgb_done_wq);
 
@@ -1517,6 +1576,7 @@ static int fimd_probe(struct platform_device *pdev)
 	init_waitqueue_head(&ctx->wait_vsync_queue);
 	init_waitqueue_head(&ctx->rgb_done_wq);
 	spin_lock_init(&ctx->rgb_lock);
+	spin_lock_init(&ctx->stream_lock);
 	timer_setup(&ctx->rgb_te_timer, fimd_rgb_te_timeout, 0);
 	atomic_set(&ctx->wait_vsync_event, 0);
 
