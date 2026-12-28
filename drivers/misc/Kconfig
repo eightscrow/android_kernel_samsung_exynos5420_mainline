@@ -660,5 +660,13 @@ source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
+config MOBICORE_DRIVER
+	tristate "MobiCore secure world of the Exynos5420"
+	depends on ARCH_EXYNOS5 && NET
+	help
+	  Say Y or M here for the driver of the MobiCore t-base-200 that
+	  Samsung ships as the secure world of Exynos5420 devices. The
+	  MobiCore daemon loads the trustlets through it.
+
 source "drivers/misc/rp1/Kconfig"
 endmenu

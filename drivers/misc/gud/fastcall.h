@@ -132,6 +132,7 @@ static inline long _smc(void *data)
 #endif
 			"smc 0\n"
 			: "+r"(reg0), "+r"(reg1), "+r"(reg2), "+r"(reg3)
+			: : "memory"
 		);
 
 		/* set response */

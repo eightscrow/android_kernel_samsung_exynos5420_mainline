@@ -31,57 +31,52 @@
 /* MobiCore memory context data */
 struct mc_mem_context mem_ctx;
 
-/* convert L2 PTE to page pointer */
-static inline struct page *l2_pte_to_page(pte_t pte)
+/*
+ * Small page entry of the ARMv7 short descriptors, which the secure world
+ * uses whatever format the kernel has: write-back, write-allocate, shared,
+ * not global, read and write for all, execute never.
+ */
+#define MC_L2_XN		BIT(0)
+#define MC_L2_SMALL_PAGE	BIT(1)
+#define MC_L2_B			BIT(2)
+#define MC_L2_C			BIT(3)
+#define MC_L2_AP_RW		(3 << 4)
+#define MC_L2_TEX(x)		((x) << 6)
+#define MC_L2_S			BIT(10)
+#define MC_L2_NG		BIT(11)
+#define MC_L2_FLAGS		(MC_L2_XN | MC_L2_SMALL_PAGE | MC_L2_B | \
+				 MC_L2_C | MC_L2_AP_RW | MC_L2_TEX(1) | \
+				 MC_L2_S | MC_L2_NG)
+
+static inline struct page *l2_pte_to_page(u32 pte)
 {
-	unsigned long phys_page_addr = ((unsigned long)pte & PAGE_MASK);
-	unsigned int pfn = phys_page_addr >> PAGE_SHIFT;
-	struct page *page = pfn_to_page(pfn);
-	return page;
+	return pfn_to_page(pte >> PAGE_SHIFT);
 }
 
-/* convert page pointer to L2 PTE */
-static inline pte_t page_to_l2_pte(struct page *page)
+static void release_page(struct mc_l2_table *table, struct page *page)
 {
-	unsigned long pfn = page_to_pfn(page);
-	unsigned long phys_addr = (pfn << PAGE_SHIFT);
-	pte_t pte = (pte_t)(phys_addr & PAGE_MASK);
-	return pte;
+	if (table->pinned) {
+		unpin_user_pages_dirty_lock(&page, 1, true);
+	} else {
+		SetPageDirty(page);
+		put_page(page);
+	}
 }
 
-static inline void release_page(struct page *page)
-{
-	SetPageDirty(page);
-
-	page_cache_release(page);
-}
-
-static int lock_pages(struct task_struct *task, void *virt_start_page_addr,
+static int lock_pages(void *virt_start_page_addr,
 	int pages_no, struct page **pages)
 {
 	int locked_pages;
 
-	/* lock user pages, must hold the mmap_sem to do this. */
-	down_read(&(task->mm->mmap_sem));
-	locked_pages = get_user_pages(
-				task,
-				task->mm,
-				(unsigned long)virt_start_page_addr,
-				pages_no,
-				1, /* write access */
-				0,
-				pages,
-				NULL);
-	up_read(&(task->mm->mmap_sem));
+	/* The secure world keeps the physical addresses: no migration */
+	locked_pages = pin_user_pages_fast((unsigned long)virt_start_page_addr,
+				pages_no, FOLL_WRITE | FOLL_LONGTERM, pages);
 
-	/* check if we could lock all pages. */
 	if (locked_pages != pages_no) {
-		MCDRV_DBG_ERROR(mcd, "get_user_pages() failed, locked_pages=%d",
-				locked_pages);
-		if (locked_pages > 0) {
-			/* release all locked pages. */
-			release_pages(pages, locked_pages, 0);
-		}
+		MCDRV_DBG_ERROR(mcd, "pinned %d of %d pages", locked_pages,
+				pages_no);
+		if (locked_pages > 0)
+			unpin_user_pages(pages, locked_pages);
 		return -ENOMEM;
 	}
 
@@ -89,7 +84,7 @@ static int lock_pages(struct task_struct *task, void *virt_start_page_addr,
 }
 
 /* Get kernel pointer to shared L2 table given a per-process reference */
-struct l2table *get_l2_table_kernel_virt(struct mc_l2_table *table)
+static struct l2table *get_l2_table_kernel_virt(struct mc_l2_table *table)
 {
 	if (WARN(!table, "Invalid L2 table"))
 		return NULL;
@@ -104,7 +99,7 @@ struct l2table *get_l2_table_kernel_virt(struct mc_l2_table *table)
 }
 
 /* Get physical address of a shared L2 table given a per-process reference */
-struct l2table *get_l2_table_phys(struct mc_l2_table *table)
+static struct l2table *get_l2_table_phys(struct mc_l2_table *table)
 {
 	if (WARN(!table, "Invalid L2 table"))
 		return NULL;
@@ -125,7 +120,7 @@ static inline int in_use(struct mc_l2_table *table)
  * Search the list of used l2 tables and return the one with the handle.
  * Assumes the table_lock is taken.
  */
-struct mc_l2_table *find_l2_table(unsigned int handle)
+static struct mc_l2_table *find_l2_table(unsigned int handle)
 {
 	struct mc_l2_table *table;
 
@@ -150,6 +145,9 @@ static int alloc_table_store(void)
 	/* temp list for holding the l2 tables */
 	LIST_HEAD(temp);
 
+	BUILD_BUG_ON(sizeof(struct mc_l2_table_store) != PAGE_SIZE);
+	BUILD_BUG_ON(sizeof(struct page *) != sizeof(u32));
+
 	store = get_zeroed_page(GFP_KERNEL);
 	if (!store)
 		return -ENOMEM;
@@ -159,7 +157,7 @@ static int alloc_table_store(void)
 	 * memory is not supposed to get swapped out. But we
 	 * play safe....
 	 */
-	page = virt_to_page(store);
+	page = virt_to_page((void *)store);
 	SetPageReserved(page);
 
 	/* add all the descriptors to the free descriptors list */
@@ -171,7 +169,7 @@ static int alloc_table_store(void)
 	/* initialize */
 	l2table_set->kernel_virt = (void *)store;
 	l2table_set->page = page;
-	l2table_set->phys = (void *)virt_to_phys((void *)store);
+	l2table_set->phys = (void *)(unsigned long)virt_to_phys((void *)store);
 	/* the set is not yet used */
 	atomic_set(&l2table_set->used_tables, 0);
 
@@ -378,8 +376,9 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 	 */
 	l2table_as_array_of_pointers_to_page = (struct page **)l2table;
 
-	/* Request comes from user space */
-	if (task != NULL && !is_vmalloc_addr(wsm_buffer)) {
+	/* Request comes from user space; kernel addresses are refused there */
+	table->pinned = task != NULL;
+	if (task != NULL) {
 		/*
 		 * lock user page in memory, so they do not get swapped
 		 * out.
@@ -390,7 +389,7 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 		 * http://osdir.com/ml/linux-media/2009-07/msg00813.html
 		 * http://lwn.net/Articles/275808/
 		 */
-		ret = lock_pages(task, virt_addr_page, nr_of_pages,
+		ret = lock_pages(virt_addr_page, nr_of_pages,
 				 l2table_as_array_of_pointers_to_page);
 		if (ret != 0) {
 			MCDRV_DBG_ERROR(mcd, "lock_user_pages() failed");
@@ -398,14 +397,10 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 		}
 	}
 	/* Request comes from kernel space(cont buffer) */
-	else if (task == NULL && !is_vmalloc_addr(wsm_buffer)) {
+	else if (!is_vmalloc_addr(wsm_buffer)) {
 		void *uaddr = wsm_buffer;
 		for (i = 0; i < nr_of_pages; i++) {
 			page = virt_to_page(uaddr);
-			if (!page) {
-				MCDRV_DBG_ERROR(mcd, "failed to map address");
-				return -EINVAL;
-			}
 			get_page(page);
 			l2table_as_array_of_pointers_to_page[i] = page;
 			uaddr += PAGE_SIZE;
@@ -418,6 +413,8 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 			page = vmalloc_to_page(uaddr);
 			if (!page) {
 				MCDRV_DBG_ERROR(mcd, "failed to map address");
+				while (i--)
+					put_page(l2table_as_array_of_pointers_to_page[i]);
 				return -EINVAL;
 			}
 			get_page(page);
@@ -438,7 +435,9 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 	 * Any mixed contents will make cleanup difficult.
 	 */
 	for (i = 0; i < nr_of_pages; i++) {
-		pte_t pte;
+		phys_addr_t pa;
+		u32 pte;
+
 		page = l2table_as_array_of_pointers_to_page[i];
 
 		/*
@@ -450,20 +449,10 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 		 * http://lwn.net/Articles/409032/
 		 * is also worth reading.
 		 */
-		pte = page_to_l2_pte(page)
-				| PTE_EXT_AP1 | PTE_EXT_AP0
-				| PTE_CACHEABLE | PTE_BUFFERABLE
-				| PTE_TYPE_SMALL | PTE_TYPE_EXT | PTE_EXT_NG;
-		/*
-		 * Linux uses different mappings for SMP systems(the
-		 * sharing flag is set for the pte. In order not to
-		 * confuse things too much in Mobicore make sure the
-		 * shared buffers have the same flags.
-		 * This should also be done in SWD side
-		 */
-#ifdef CONFIG_SMP
-		pte |= PTE_EXT_SHARED | PTE_EXT_TEX(1);
-#endif
+		pa = page_to_phys(page);
+		/* All RAM of this SoC is below 4 GiB */
+		WARN_ON_ONCE(pa > U32_MAX);
+		pte = (u32)pa | MC_L2_FLAGS;
 
 		l2table->table_entries[i] = pte;
 		MCDRV_DBG_VERBOSE(mcd, "L2 entry %d:  0x%08x", i,
@@ -471,8 +460,8 @@ static int map_buffer(struct task_struct *task, void *wsm_buffer,
 	}
 
 	/* ensure rest of table is empty */
-	while (i < 255)
-		l2table->table_entries[i++] = (pte_t)0;
+	while (i < MC_ARM_L2_TABLE_ENTRIES)
+		l2table->table_entries[i++] = 0;
 
 
 	return ret;
@@ -499,9 +488,7 @@ static void unmap_buffers(struct mc_l2_table *table)
 	/* release all locked user space pages */
 	for (i = 0; i < table->pages; i++) {
 		/* convert physical entries from L2 table to page pointers */
-		pte_t pte = l2table->table_entries[i];
-		struct page *page = l2_pte_to_page(pte);
-		release_page(page);
+		release_page(table, l2_pte_to_page(l2table->table_entries[i]));
 	}
 
 	/* remember that all pages have been freed */
@@ -698,7 +685,7 @@ int mc_init_l2_tables(void)
 	return 0;
 }
 
-void mc_release_l2_tables()
+void mc_release_l2_tables(void)
 {
 	struct mc_l2_table *table;
 	/* Check if some WSM is still in use. */

@@ -25,7 +25,6 @@
 #include "pm.h"
 #include "fastcall.h"
 #include "ops.h"
-#include "logging.h"
 #include "debug.h"
 
 #ifdef MC_CRYPTO_CLOCK_MANAGEMENT
@@ -52,16 +51,6 @@ static bool sleep_ready(void)
 	return true;
 }
 
-static void mc_suspend_handler(struct work_struct *work)
-{
-	if (!ctx->mcp)
-		return;
-
-	ctx->mcp->flags.sleep_mode.SleepReq = REQ_TO_SLEEP;
-	_nsiq();
-}
-DECLARE_WORK(suspend_work, mc_suspend_handler);
-
 static inline void dump_sleep_params(struct mc_flags *flags)
 {
 	MCDRV_DBG(mcd, "MobiCore IDLE=%d!", flags->schedule);
@@ -79,17 +68,9 @@ static int mc_suspend_notifier(struct notifier_block *nb,
 	if (!mcp)
 		return 0;
 
-#ifdef MC_MEM_TRACES
-	mobicore_log_read();
-#endif
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		/*
-		 * Make sure we have finished all the work otherwise
-		 * we end up in a race condition
-		 */
-		cancel_work_sync(&suspend_work);
 		/*
 		 * We can't go to sleep if MobiCore is not IDLE
 		 * or not Ready to sleep
@@ -97,8 +78,8 @@ static int mc_suspend_notifier(struct notifier_block *nb,
 		dump_sleep_params(&mcp->flags);
 		if (!sleep_ready()) {
 			ctx->mcp->flags.sleep_mode.SleepReq = REQ_TO_SLEEP;
-			schedule_work_on(0, &suspend_work);
-			flush_work(&suspend_work);
+			/* By the thread of all secure calls, on CPU 0 */
+			mc_nsiq();
 			if (!sleep_ready()) {
 				dump_sleep_params(&mcp->flags);
 				ctx->mcp->flags.sleep_mode.SleepReq = 0;

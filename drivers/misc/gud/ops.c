@@ -50,8 +50,7 @@ static inline long smc(union fc_generic *fc)
 
 #ifdef MC_FASTCALL_WORKER_THREAD
 
-static struct task_struct *fastcall_thread;
-static DEFINE_KTHREAD_WORKER(fastcall_worker);
+static struct kthread_worker *fastcall_worker;
 
 struct fastcall_work {
 	struct kthread_work work;
@@ -81,38 +80,23 @@ void mc_fastcall(void *data)
 		.data = data,
 	};
 
-	queue_kthread_work(&fastcall_worker, &fc_work.work);
-	flush_kthread_work(&fc_work.work);
+	kthread_queue_work(fastcall_worker, &fc_work.work);
+	kthread_flush_work(&fc_work.work);
 }
 
 int mc_fastcall_init(struct mc_context *context)
 {
-	int ret = 0;
-
 	ctx = context;
 
-	fastcall_thread = kthread_create(kthread_worker_fn, &fastcall_worker,
-					 "mc_fastcall");
-	if (IS_ERR(fastcall_thread)) {
-		ret = PTR_ERR(fastcall_thread);
-		fastcall_thread = NULL;
-		MCDRV_DBG_ERROR(mcd, "cannot create fastcall wq (%d)", ret);
-		return ret;
-	}
-
 	/* this thread MUST run on CPU 0 */
-	kthread_bind(fastcall_thread, 0);
-	wake_up_process(fastcall_thread);
+	fastcall_worker = kthread_run_worker_on_cpu(0, 0, "mc_fastcall/%u");
 
-	return 0;
+	return PTR_ERR_OR_ZERO(fastcall_worker);
 }
 
 void mc_fastcall_destroy(void)
 {
-	if (!IS_ERR_OR_NULL(fastcall_thread)) {
-		kthread_stop(fastcall_thread);
-		fastcall_thread = NULL;
-	}
+	kthread_destroy_worker(fastcall_worker);
 }
 #else
 

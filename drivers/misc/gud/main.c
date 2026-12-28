@@ -30,6 +30,10 @@
 #include <linux/completion.h>
 #include <linux/fdtable.h>
 #include <linux/cdev.h>
+#include <linux/mod_devicetable.h>
+#include <linux/platform_device.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/task.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/tcp_states.h>
@@ -43,18 +47,9 @@
 #include "ops.h"
 #include "pm.h"
 #include "debug.h"
-#include "logging.h"
 
-/* Define a MobiCore device structure for use with dev_debug() etc */
-struct device_driver mcd_debug_name = {
-	.name = "mcdrvkmod"
-};
-
-struct device mcd_debug_subname = {
-	.driver = &mcd_debug_name
-};
-
-struct device *mcd = &mcd_debug_subname;
+/* The device of the MobiCore node, for messages */
+struct device *mcd;
 
 /* We need 2 devices for admin and user interface*/
 #define MC_DEV_MAX 2
@@ -64,32 +59,6 @@ static dev_t mc_dev_admin, mc_dev_user;
 struct cdev mc_admin_cdev, mc_user_cdev;
 /* Device class for the driver assigned major */
 static struct class *mc_device_class;
-
-#ifndef FMODE_PATH
- #define FMODE_PATH 0x0
-#endif
-
-static struct sock *__get_socket(struct file *filp)
-{
-	struct sock *u_sock = NULL;
-	struct inode *inode = filp->f_path.dentry->d_inode;
-
-	/*
-	 *	Socket ?
-	 */
-	if (S_ISSOCK(inode->i_mode) && !(filp->f_mode & FMODE_PATH)) {
-		struct socket *sock = SOCKET_I(inode);
-		struct sock *s = sock->sk;
-
-		/*
-		 *	PF_UNIX ?
-		 */
-		if (s && sock->ops && sock->ops->family == PF_UNIX)
-			u_sock = s;
-	}
-	return u_sock;
-}
-
 
 /* MobiCore interrupt context data */
 struct mc_context ctx;
@@ -177,13 +146,31 @@ found:
 	return ret;
 }
 
+/* The task at the other end of the unix socket fd of the caller */
+static struct task_struct *get_peer_task(int32_t fd)
+{
+	struct task_struct *peer = NULL;
+	struct file *fp = fget(fd);
+	struct socket *sock;
+
+	if (!fp)
+		return NULL;
+	sock = sock_from_file(fp);
+	if (sock && sock->sk && sock->sk->sk_family == PF_UNIX) {
+		spin_lock(&sock->sk->sk_peer_lock);
+		if (sock->sk->sk_peer_pid)
+			peer = get_pid_task(sock->sk->sk_peer_pid, PIDTYPE_PID);
+		spin_unlock(&sock->sk->sk_peer_lock);
+	}
+	fput(fp);
+	return peer;
+}
+
 bool mc_check_owner_fd(struct mc_instance *instance, int32_t fd)
 {
-#ifndef __ARM_VE_A9X4_STD__
+	struct task_struct *peer;
 	struct file *fp;
-	struct sock *s;
-	struct files_struct *files;
-	struct task_struct *peer = NULL;
+	unsigned int i;
 	bool ret = false;
 
 	MCDRV_DBG(mcd, "Finding wsm for fd = %d", fd);
@@ -193,42 +180,19 @@ bool mc_check_owner_fd(struct mc_instance *instance, int32_t fd)
 	if (is_daemon(instance))
 		return true;
 
-	fp = fcheck_files(current->files, fd);
-	s = __get_socket(fp);
-	if (s) {
-		peer = get_pid_task(s->sk_peer_pid, PIDTYPE_PID);
-		MCDRV_DBG(mcd, "Found pid for fd %d", peer->pid);
-	}
+	peer = get_peer_task(fd);
 	if (peer) {
-		task_lock(peer);
-		files = peer->files;
-		if (!files)
-			goto out;
-		for (fd = 0; fd < files_fdtable(files)->max_fds; fd++) {
-			fp = fcheck_files(files, fd);
-			if (!fp)
-				continue;
-			if (fp->private_data == instance) {
-				MCDRV_DBG(mcd, "Found owner!");
-				ret = true;
-				goto out;
-			}
-
+		for (i = 0; !ret && (fp = fget_task_next(peer, &i)); i++) {
+			ret = fp->private_data == instance;
+			fput(fp);
 		}
-	} else {
-		MCDRV_DBG(mcd, "Owner not found!");
-		return false;
+		put_task_struct(peer);
 	}
-out:
-	if (peer)
-		task_unlock(peer);
 	if (!ret)
 		MCDRV_DBG(mcd, "Owner not found!");
 	return ret;
-#else
-	return true;
-#endif
 }
+
 static uint32_t mc_find_cont_wsm(struct mc_instance *instance, uint32_t handle,
 	int32_t fd, uint32_t *phys, uint32_t *len)
 {
@@ -287,7 +251,6 @@ static int __free_buffer(struct mc_instance *instance, uint32_t handle,
 	void *uaddr = NULL;
 	size_t len = 0;
 #ifndef MC_VM_UNMAP
-	struct mm_struct *mm = current->mm;
 #endif
 
 	if (WARN(!instance, "No instance data available"))
@@ -315,15 +278,7 @@ found_buffer:
 	 * it hasn't already been unmapped
 	 */
 	if (unlock == false && uaddr != NULL) {
-#ifndef MC_VM_UNMAP
-		/* do_munmap must be done with mm->mmap_sem taken */
-		down_write(&mm->mmap_sem);
-		ret = do_munmap(mm, (long unsigned int)uaddr, len);
-		up_write(&mm->mmap_sem);
-
-#else
 		ret = vm_munmap((long unsigned int)uaddr, len);
-#endif
 		if (ret < 0) {
 			/*
 			 * Something is not right if we end up here, better not
@@ -388,7 +343,7 @@ int mc_get_buffer(struct mc_instance *instance,
 	}
 
 	order = get_order(len);
-	if (order > MAX_ORDER) {
+	if (order > MAX_PAGE_ORDER) {
 		MCDRV_DBG_WARN(mcd, "Buffer size too large");
 		return -ENOMEM;
 	}
@@ -418,7 +373,7 @@ int mc_get_buffer(struct mc_instance *instance,
 		ret = -ENOMEM;
 		goto err;
 	}
-	phys = (void *)virt_to_phys(addr);
+	phys = (void *)(unsigned long)virt_to_phys(addr);
 	cbuffer->handle = get_unique_id();
 	cbuffer->phys = phys;
 	cbuffer->addr = addr;
@@ -481,7 +436,7 @@ unlock:
 	return ret;
 }
 
-void *get_mci_base_phys(unsigned int len)
+static void *get_mci_base_phys(unsigned int len)
 {
 	if (ctx.mci_base.phys) {
 		return ctx.mci_base.phys;
@@ -497,7 +452,7 @@ void *get_mci_base_phys(unsigned int len)
 			memset(&ctx.mci_base, 0, sizeof(ctx.mci_base));
 			return NULL;
 		}
-		ctx.mci_base.phys = (void *)virt_to_phys(ctx.mci_base.addr);
+		ctx.mci_base.phys = (void *)(unsigned long)virt_to_phys(ctx.mci_base.addr);
 		return ctx.mci_base.phys;
 	}
 }
@@ -691,7 +646,7 @@ static int mc_fd_mmap(struct file *file, struct vm_area_struct *vmarea)
 
 found:
 		buffer->uaddr = (void *)vmarea->vm_start;
-		vmarea->vm_flags |= VM_IO;
+		vm_flags_set(vmarea, VM_IO);
 		/*
 		 * Convert kernel address to user address. Kernel address begins
 		 * at PAGE_OFFSET, user address range is below PAGE_OFFSET.
@@ -718,7 +673,7 @@ found:
 			return -EFAULT;
 		if (len != ctx.mci_base.len)
 			return -EINVAL;
-		vmarea->vm_flags |= VM_IO;
+		vm_flags_set(vmarea, VM_IO);
 		/*
 		 * Convert kernel address to user address. Kernel address begins
 		 * at PAGE_OFFSET, user address range is below PAGE_OFFSET.
@@ -738,12 +693,7 @@ found:
 
 static inline int ioctl_check_pointer(unsigned int cmd, int __user *uarg)
 {
-	int err = 0;
-	if (_IOC_DIR(cmd) & _IOC_READ)
-		err = !access_ok(VERIFY_WRITE, uarg, _IOC_SIZE(cmd));
-	else if (_IOC_DIR(cmd) & _IOC_WRITE)
-		err = !access_ok(VERIFY_READ, uarg, _IOC_SIZE(cmd));
-	if (err)
+	if (_IOC_DIR(cmd) != _IOC_NONE && !access_ok(uarg, _IOC_SIZE(cmd)))
 		return -EFAULT;
 
 	return 0;
@@ -827,9 +777,6 @@ static long mc_fd_user_ioctl(struct file *file, unsigned int cmd,
 
 	} /* end switch(cmd) */
 
-#ifdef MC_MEM_TRACES
-	mobicore_log_read();
-#endif
 
 	return (int)ret;
 }
@@ -952,21 +899,15 @@ static long mc_fd_admin_ioctl(struct file *file, unsigned int cmd,
 		break;
 	}
 
-	case MC_IO_LOG_SETUP: {
-#ifdef MC_MEM_TRACES
-		ret = mobicore_log_setup();
-#endif
+	/* There is no trace buffer. The daemon accepts that. */
+	case MC_IO_LOG_SETUP:
 		break;
-	}
 
 	/* The rest is handled commonly by user IOCTL */
 	default:
 		ret = mc_fd_user_ioctl(file, cmd, arg);
 	} /* end switch(cmd) */
 
-#ifdef MC_MEM_TRACES
-	mobicore_log_read();
-#endif
 
 	return (int)ret;
 }
@@ -1239,7 +1180,7 @@ static int create_devices(void)
 	cdev_init(&mc_admin_cdev, &mc_admin_fops);
 	cdev_init(&mc_user_cdev, &mc_user_fops);
 
-	mc_device_class = class_create(THIS_MODULE, "mobicore");
+	mc_device_class = class_create("mobicore");
 	if (IS_ERR(mc_device_class)) {
 		MCDRV_DBG_ERROR(mcd, "failed to create device class");
 		ret = PTR_ERR(mc_device_class);
@@ -1291,16 +1232,19 @@ out:
 }
 
 /*
- * This function is called the kernel during startup or by a insmod command.
  * This device is installed and registered as cdev, then interrupt and
  * queue handling is set up
  */
-static int __init mobicore_init(void)
+static int mobicore_probe(struct platform_device *pdev)
 {
-	int ret = 0;
-	dev_set_name(mcd, "mcd");
+	int ret, irq;
 
-	dev_info(mcd, "MobiCore Driver, Build: " __TIMESTAMP__ "\n");
+	mcd = &pdev->dev;
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+
 	dev_info(mcd, "MobiCore mcDrvModuleApi version is %i.%i\n",
 		 MCDRVMODULEAPI_VERSION_MAJOR,
 		 MCDRVMODULEAPI_VERSION_MINOR);
@@ -1330,7 +1274,7 @@ static int __init mobicore_init(void)
 	atomic_set(&ctx.isr_counter, 0);
 
 	/* set up S-SIQ interrupt handler */
-	ret = request_irq(MC_INTR_SSIQ, mc_ssiq_isr, IRQF_TRIGGER_RISING,
+	ret = request_irq(irq, mc_ssiq_isr, IRQF_TRIGGER_RISING,
 			MC_ADMIN_DEVNODE, &ctx);
 	if (ret != 0) {
 		MCDRV_DBG_ERROR(mcd, "interrupt request failed");
@@ -1344,10 +1288,6 @@ static int __init mobicore_init(void)
 		goto free_isr;
 	}
 #endif
-
-	ret = create_devices();
-	if (ret != 0)
-		goto free_pm;
 
 	ret = mc_init_l2_tables();
 
@@ -1370,6 +1310,11 @@ static int __init mobicore_init(void)
 	mutex_init(&ctx.bufs_lock);
 
 	memset(&ctx.mci_base, 0, sizeof(ctx.mci_base));
+
+	/* Last: user space may open them at once */
+	ret = create_devices();
+	if (ret != 0)
+		goto free_pm;
 	MCDRV_DBG(mcd, "initialized");
 	return 0;
 
@@ -1377,7 +1322,7 @@ free_pm:
 #ifdef MC_PM_RUNTIME
 	mc_pm_free();
 free_isr:
-	free_irq(MC_INTR_SSIQ, &ctx);
+	free_irq(irq, &ctx);
 #endif
 err_req_irq:
 	mc_fastcall_destroy();
@@ -1388,12 +1333,9 @@ error:
 /*
  * This function removes this device driver from the Linux device manager .
  */
-static void __exit mobicore_exit(void)
+static void mobicore_remove(struct platform_device *pdev)
 {
 	MCDRV_DBG_VERBOSE(mcd, "enter");
-#ifdef MC_MEM_TRACES
-	mobicore_log_free();
-#endif
 
 	mc_release_l2_tables();
 
@@ -1406,7 +1348,7 @@ static void __exit mobicore_exit(void)
 	class_destroy(mc_device_class);
 	unregister_chrdev_region(mc_dev_admin, MC_DEV_MAX);
 
-	free_irq(MC_INTR_SSIQ, &ctx);
+	free_irq(platform_get_irq(pdev, 0), &ctx);
 
 	mc_fastcall_destroy();
 
@@ -1417,9 +1359,23 @@ static void __exit mobicore_exit(void)
 	MCDRV_DBG_VERBOSE(mcd, "exit");
 }
 
-/* Linux Driver Module Macros */
-module_init(mobicore_init);
-module_exit(mobicore_exit);
+static const struct of_device_id mobicore_of_match[] = {
+	{ .compatible = "samsung,exynos5420-mobicore" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mobicore_of_match);
+
+static struct platform_driver mobicore_driver = {
+	.probe	= mobicore_probe,
+	.remove	= mobicore_remove,
+	.driver	= {
+		.name = "mobicore",
+		.of_match_table = mobicore_of_match,
+		/* Sessions of the daemon do not outlive the driver */
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(mobicore_driver);
 MODULE_AUTHOR("Giesecke & Devrient GmbH");
 MODULE_AUTHOR("Trustonic Limited");
 MODULE_LICENSE("GPL v2");

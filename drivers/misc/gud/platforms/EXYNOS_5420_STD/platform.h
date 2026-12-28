@@ -14,21 +14,8 @@
 #ifndef _MC_DRV_PLATFORM_H_
 #define _MC_DRV_PLATFORM_H_
 
-#include <mach/irqs.h>
-
-/* MobiCore Interrupt. */
-#define MC_INTR_SSIQ                          IRQ_SPI(223)
-
-/* Enable mobicore mem traces */
-#define MC_MEM_TRACES
-
 /* Enable Runtime Power Management */
-#ifdef CONFIG_PM_RUNTIME
- #define MC_PM_RUNTIME
-#endif
-
-/* Enabel BL switcher notifier */
-#define MC_BL_NOTIFIER
+#define MC_PM_RUNTIME
 
 /* Enable Fastcall worker thread */
 #define MC_FASTCALL_WORKER_THREAD

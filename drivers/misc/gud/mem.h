@@ -30,7 +30,7 @@
 
 /* ARM level 2 (L2) table with 256 entries. Size: 1k */
 struct l2table {
-	pte_t	table_entries[MC_ARM_L2_TABLE_ENTRIES];
+	u32	table_entries[MC_ARM_L2_TABLE_ENTRIES];
 };
 
 /* Number of pages for L2 tables. There are 4 table in each page. */
@@ -76,6 +76,8 @@ struct mc_l2_table {
 	unsigned int		idx;
 	/* size of buffer */
 	unsigned int		pages;
+	/* user pages, pinned for as long as the secure world has them */
+	bool			pinned;
 	/* virtual address*/
 	void			*virt;
 	unsigned long		phys;
