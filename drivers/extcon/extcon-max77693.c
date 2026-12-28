@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/mfd/max77693.h>
 #include <linux/mfd/max77693-common.h>
 #include <linux/mfd/max77693-private.h>
@@ -1138,6 +1139,7 @@ static int max77693_muic_probe(struct platform_device *pdev)
 	struct fwnode_handle *fwnode;
 	int num_init_data;
 	int delay_jiffies;
+	u32 delay_ms;
 	int cable_type;
 	bool attached;
 	int ret;
@@ -1286,6 +1288,11 @@ static int max77693_muic_probe(struct platform_device *pdev)
 		info->path_uart = MAX77693_CONTROL1_SW_UART;
 		delay_jiffies = msecs_to_jiffies(DELAY_MS_DEFAULT);
 	}
+
+	/* A board may detect the cable earlier than the default */
+	if (!device_property_read_u32(&pdev->dev, "maxim,detcable-delay-ms",
+				      &delay_ms))
+		delay_jiffies = msecs_to_jiffies(delay_ms);
 
 	/* Set initial path for UART when JIG is connected to get serial logs */
 	ret = regmap_bulk_read(info->max77693->regmap_muic,
