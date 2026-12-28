@@ -179,6 +179,9 @@ static enum exynos5x_soc exynos5x_soc;
 #define PWR_CTRL2_CORE2_UP_RATIO	(1 << 4)
 #define PWR_CTRL2_CORE1_UP_RATIO	(1 << 0)
 
+/* The A7 cluster has one divider with a ratio of six bits */
+#define PWR_CTRL_KFC_DOWN_RATIO		(0x3f << 16)
+
 /*
  * list of controller registers to be saved and restored during a
  * suspend/resume cycle.
@@ -1644,6 +1647,13 @@ static void __init exynos5420_enable_idle_clock_down(void)
 	       PWR_CTRL2_DUR_STANDBY2_VAL | PWR_CTRL2_DUR_STANDBY1_VAL |
 	       PWR_CTRL2_CORE2_UP_RATIO | PWR_CTRL2_CORE1_UP_RATIO,
 	       reg_base + PWR_CTRL2);
+
+	writel(PWR_CTRL_KFC_DOWN_RATIO | PWR_CTRL1_DIV1_DOWN_EN |
+	       PWR_CTRL1_USE_CORES_WFE | PWR_CTRL1_USE_CORES_WFI,
+	       reg_base + PWR_CTRL_KFC);
+	writel(PWR_CTRL2_DIV1_UP_EN | PWR_CTRL2_DUR_STANDBY2_VAL |
+	       PWR_CTRL2_DUR_STANDBY1_VAL | PWR_CTRL2_CORE1_UP_RATIO,
+	       reg_base + PWR_CTRL2_KFC);
 }
 
 /* register exynos5420 clocks */
