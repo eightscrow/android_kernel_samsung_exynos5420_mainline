@@ -5,29 +5,10 @@
  * CPUs run on one cluster at a time, like the vendor "IKS cluster" mode.
  *
  * One policy for logical CPUs 0-3.  Its table lists the A7 (KFC) OPPs at
- * kfc_scale_pct of their clock below the A15 OPPs from a15_min_khz up.  The
- * vendor used 50 %; measured on the Tab S (pwbench, compute-bound, 4 threads)
- * an A7 at 1.3 GHz matches an A15 at ~830 MHz (64 %) for 30 % less power, and
- * the A15 at 700/800 MHz is slower and costlier than the A7 at 1.3 GHz, so the
- * defaults are 64 % and 900 MHz.  A request on the other
- * cluster parks the current one at its edge OPP and queues a migration
- * (exynos5420_cluster_migrate(): all online CPUs hand over in parallel, with
- * CPU hotplug as the fallback), after down_ms (to the A7s) or up_ms (to the
- * A15s), and never sooner than min_residency_ms after the last one.
- *
- * Each cluster's clock and supply are only changed while the CPUs run on it:
- * reprogramming the PLL of a powered-off cluster hangs.
- *
- * With the hotplug migration (200-400 ms) switching per burst only added
- * stalls; the parallel switch (1-4 ms) makes the A15s usable per interaction.
- * Replay tests on the Tab S (2026-12-20, screen off, whole-device current)
- * picked these defaults: the first input event of an interaction puts the
- * A15s at >= 1.6 GHz for 200 ms (boost_a15_*), then an 800 MHz A7 floor holds
- * for 1 s (boost_*); sustained load moves to the A15s after up_ms 300 and
- * back down_ms 1000 after it drops, at most every min_residency_ms 500.
- * Against A7 + floor only: app launch 313 -> 141 ms (A15-only: 137 ms), no
- * late scroll frames, the same current (89 mA idle, ~102-106 mA scrolling);
- * A15-only costs 9-22 mA more for the same latency.
+ * kfc_scale_pct of their clock below the A15 OPPs from a15_min_khz up.
+ * The core tracks the requested clock. One worker programs the active
+ * cluster and handles crossings so a target cannot block CPU hotplug.
+ * Never reprogram the PLL of a powered-off cluster.
  *
  * Parameters (/sys/module/exynos5420_bl_cpufreq/parameters/, also on the
  * kernel command line as exynos5420_bl_cpufreq.<name>=):
@@ -37,7 +18,7 @@
  *   boost_khz		A7 clock (real kHz) held as the floor on input, 0 = off
  *   boost_ms		how long after the last input event
  *   boost_a15_khz	A15 floor (kHz) at the first input event of an interaction
- *			(none for boost_ms), 0 = off; the migration then skips
+ *			(none for boost_ms), 0 = off; a big floor skips
  *			up_ms/min_residency_ms (a parallel switch takes ~2 ms)
  *   boost_a15_ms	how long that A15 floor holds; then the A7 floor applies
  *   boost_kick		write anything: boost as if an input event arrived
@@ -49,10 +30,13 @@
 
 #define pr_fmt(fmt) "bl-cpufreq: " fmt
 
+#include <linux/arch_topology.h>
 #include <linux/clk.h>
+#include <linux/sched.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/input.h>
 #include <linux/jiffies.h>
@@ -88,15 +72,17 @@ static struct bl_cluster bl[2] = {
 };
 
 static struct cpufreq_frequency_table *bl_table;
-static struct cpufreq_policy *bl_policy;
 static struct freq_qos_request bl_min_req, bl_boost_req;
 static bool bl_min_req_added, bl_boost_req_added;
 
 static DEFINE_MUTEX(bl_mutex);		/* rate changes + migrations */
+static struct workqueue_struct *bl_wq;	/* high priority: a clock must not wait for the load it is for */
 static struct delayed_work bl_work;
 static unsigned int bl_want;		/* last requested table index */
 static bool bl_frozen;			/* suspend: no migrations */
-static unsigned long bl_last_switch;	/* jiffies */
+static unsigned long bl_retry_at;
+static bool bl_retry;
+static unsigned long bl_last_switch;
 
 static bool enable = true;
 static unsigned int down_ms = 1000;
@@ -106,11 +92,16 @@ static unsigned int boost_khz = 800000;
 static unsigned int boost_ms = 1000;
 static unsigned int boost_a15_khz = 1600000;	/* 0 = touch never moves to the A15s */
 static unsigned int boost_a15_ms = 200;
-static unsigned long bl_a15_until;	/* jiffies: A15 touch boost active before this */
 static unsigned int kfc_scale_pct = 64;
 static unsigned int a15_min_khz = 900000;
-static unsigned int switches_down, switches_up, switch_failures;
+static unsigned int switches_down, switches_up, switches_refused, switch_failures;
 static unsigned int last_switch_us, max_switch_us;
+static unsigned int applied_khz;
+static unsigned int rate_errors;
+
+module_param(applied_khz, uint, 0444);
+MODULE_PARM_DESC(applied_khz, "Active clock in policy units");
+module_param(rate_errors, uint, 0444);
 
 static int bl_enable_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops bl_enable_ops = {
@@ -120,11 +111,11 @@ static const struct kernel_param_ops bl_enable_ops = {
 module_param_cb(enable, &bl_enable_ops, &enable, 0644);
 MODULE_PARM_DESC(enable, "use the A7 cluster (0: A15 OPPs only)");
 module_param(down_ms, uint, 0644);
-MODULE_PARM_DESC(down_ms, "delay before moving to the A7s");
+MODULE_PARM_DESC(down_ms, "Low demand required to move to the A7s");
 module_param(up_ms, uint, 0644);
-MODULE_PARM_DESC(up_ms, "delay before moving to the A15s");
+MODULE_PARM_DESC(up_ms, "High demand required to move to the A15s");
 module_param(min_residency_ms, uint, 0644);
-MODULE_PARM_DESC(min_residency_ms, "minimum time between two migrations");
+MODULE_PARM_DESC(min_residency_ms, "Minimum big residence before an automatic downshift");
 module_param(boost_khz, uint, 0644);
 MODULE_PARM_DESC(boost_khz, "A7 floor (real kHz) while the user interacts, 0 = off");
 module_param(boost_ms, uint, 0644);
@@ -143,6 +134,7 @@ module_param(a15_min_khz, uint, 0444);
 MODULE_PARM_DESC(a15_min_khz, "lowest A15 OPP listed (load time)");
 module_param(switches_down, uint, 0444);
 module_param(switches_up, uint, 0444);
+module_param(switches_refused, uint, 0444);
 module_param(switch_failures, uint, 0444);
 module_param(last_switch_us, uint, 0444);
 module_param(max_switch_us, uint, 0444);
@@ -153,132 +145,262 @@ static unsigned int bl_cluster_of(unsigned int idx)
 						    EXYNOS5420_CLUSTER_A15;
 }
 
-/* bl_mutex held, CPUs on @cl */
+static unsigned int bl_max_khz;
+static unsigned int applied_scale;	/* of all CPUs, for the scheduler */
+
+/* The active clock is known at each transition, without sampling a counter. */
+static void bl_scale_tick(void)
+{
+	this_cpu_write(arch_freq_scale, READ_ONCE(applied_scale));
+}
+
+static struct scale_freq_data bl_scale_source = {
+	.source = SCALE_FREQ_SOURCE_CPUFREQ,
+	.set_freq_scale = bl_scale_tick,
+};
+
+static unsigned int bl_read_clock(unsigned int cl)
+{
+	unsigned int khz = clk_get_rate(bl[cl].clk) / 1000;
+
+	return cl == EXYNOS5420_CLUSTER_KFC ? khz / 100 * kfc_scale_pct : khz;
+}
+
+/* Called with bl_mutex held or during policy initialization. */
+static void bl_publish(unsigned int cl)
+{
+	unsigned int khz = bl_read_clock(cl);
+	unsigned long scale;
+	unsigned int cpu;
+
+	if (WARN_ON_ONCE(!khz))
+		return;
+	scale = (min(khz, bl_max_khz) << SCHED_CAPACITY_SHIFT) / bl_max_khz;
+	WRITE_ONCE(applied_khz, khz);
+	WRITE_ONCE(applied_scale, scale);
+	for_each_possible_cpu(cpu)
+		WRITE_ONCE(per_cpu(arch_freq_scale, cpu), scale);
+}
+
 static int bl_set_rate(unsigned int cl, unsigned int khz)
 {
 	int ret = dev_pm_opp_set_rate(bl[cl].dev, khz * 1000UL);
 
-	if (ret)
-		pr_err("%s: %u kHz: %d\n", bl[cl].name, khz, ret);
+	bl_publish(cl);
+	if (ret) {
+		rate_errors++;
+		pr_err_ratelimited("%s: %u kHz: %d\n", bl[cl].name, khz, ret);
+	}
 	return ret;
 }
 
 static unsigned int bl_a15_lo;	/* first listed A15 OPP index */
+
+static int bl_migrate(unsigned int cl)
+{
+	int ret = exynos5420_cluster_migrate(cl);
+
+	bl_publish(exynos5420_cluster_current());
+	return ret;
+}
 
 static unsigned int bl_a15_min(void)
 {
 	return bl[EXYNOS5420_CLUSTER_A15].khz[bl_a15_lo];
 }
 
-static void bl_queue(unsigned int target)
+static void bl_request(void)
 {
-	unsigned long delay = msecs_to_jiffies(target == EXYNOS5420_CLUSTER_KFC ?
-					       down_ms : up_ms);
-	unsigned long earliest = bl_last_switch + msecs_to_jiffies(min_residency_ms);
-
-	if (time_before(jiffies + delay, earliest))
-		delay = earliest - jiffies;
-	/* touch boost to the A15s: now (a parallel switch takes ~2 ms) */
-	if (target == EXYNOS5420_CLUSTER_A15 &&
-	    time_before(jiffies, READ_ONCE(bl_a15_until)))
-		delay = 0;
-	/*
-	 * An up-switch must not wait behind a queued (longer) down-switch; a
-	 * down-switch keeps a pending one unless its own delay is shorter
-	 * (e.g. down_ms was just lowered).
-	 */
-	if (target == EXYNOS5420_CLUSTER_A15 ||
-	    (delayed_work_pending(&bl_work) &&
-	     time_before(jiffies + delay, bl_work.timer.expires)))
-		mod_delayed_work(system_unbound_wq, &bl_work, delay);
-	else
-		queue_delayed_work(system_unbound_wq, &bl_work, delay);
+	if (!READ_ONCE(bl_frozen))
+		mod_delayed_work(bl_wq, &bl_work, 0);
 }
 
-static int bl_target_index(struct cpufreq_policy *policy, unsigned int idx)
+/*
+ * Hotplug can stop the governor during migration. Never wait here. Not
+ * ->target_index(): the core drops that call when a new limit leaves the
+ * requested clock as it is, but the limit can end the delay of a migration.
+ */
+static int bl_target(struct cpufreq_policy *policy, unsigned int khz,
+		     unsigned int relation)
 {
-	unsigned int cl = bl_cluster_of(idx), here;
-	int ret;
+	struct cpufreq_freqs freqs = { .old = policy->cur, .new = khz };
+	int idx = cpufreq_frequency_table_get_index(policy, khz);
 
+	if (idx < 0)
+		return idx;
+	if (freqs.old != freqs.new)
+		cpufreq_freq_transition_begin(policy, &freqs);
 	WRITE_ONCE(bl_want, idx);
+	bl_request();
+	if (freqs.old != freqs.new)
+		cpufreq_freq_transition_end(policy, &freqs, 0);
+	return 0;
+}
 
-	/*
-	 * Never wait for a migration here: it takes CPUs offline, which stops
-	 * the governor and waits for this very call to return.  The migration
-	 * work applies bl_want when it is done.
-	 */
-	if (!mutex_trylock(&bl_mutex))
+static unsigned int bl_refused_in_row;
+static unsigned long bl_sample;
+static unsigned long bl_credit;		/* demand for the other cluster, survives short reversals */
+static bool bl_pending;
+
+static void bl_reset_demand(void)
+{
+	bl_pending = false;
+	bl_sample = jiffies;
+	bl_credit = 0;
+	bl_last_switch = jiffies;
+	bl_retry = false;
+}
+
+/* Only the worker schedules timers. An immediate request always wins. */
+static void bl_later(unsigned long delay)
+{
+	if (!READ_ONCE(bl_frozen))
+		queue_delayed_work(bl_wq, &bl_work, delay);
+}
+
+/* Charge the time since the last sample to the previous request. */
+static unsigned long bl_delay(unsigned int here, bool opposite, bool force)
+{
+	bool big = here == EXYNOS5420_CLUSTER_A15;
+	unsigned long now = jiffies;
+	unsigned long elapsed = now - bl_sample;
+	unsigned long limit, delay, end;
+
+	limit = msecs_to_jiffies(big ? READ_ONCE(down_ms) : READ_ONCE(up_ms));
+	bl_sample = now;
+	bl_credit = min(bl_credit, limit);
+	if (bl_pending)
+		bl_credit += min(elapsed, limit - bl_credit);
+	else
+		bl_credit -= min(bl_credit, min(elapsed, limit) * (big ? 1 : 2));
+
+	bl_pending = opposite;
+	if (!opposite || force)
 		return 0;
 
-	here = exynos5420_cluster_current();
-	if (cl == here) {
-		cancel_delayed_work(&bl_work);
-		ret = bl_set_rate(here, BL_KHZ(bl_table[idx].driver_data));
-	} else {
-		/* park at the edge towards the wanted cluster, then switch */
-		ret = bl_set_rate(here, cl == EXYNOS5420_CLUSTER_KFC ?
-				  bl_a15_min() : bl[here].khz[bl[here].nr - 1]);
-		if (!READ_ONCE(bl_frozen))
-			bl_queue(cl);
-	}
-	mutex_unlock(&bl_mutex);
-	return ret;
+	delay = limit - bl_credit;
+	end = bl_last_switch + msecs_to_jiffies(READ_ONCE(min_residency_ms));
+	if (big && time_before(now, end))
+		delay = max(delay, end - now);
+	return delay;
+}
+
+static unsigned int bl_limit(unsigned int idx, unsigned int floor,
+			     unsigned int cap)
+{
+	while (bl_table[idx].frequency < floor &&
+	       bl_table[idx + 1].frequency != CPUFREQ_TABLE_END)
+		idx++;
+	while (idx && bl_table[idx].frequency > cap)
+		idx--;
+	return idx;
 }
 
 static void bl_work_fn(struct work_struct *work)
 {
-	unsigned int idx, cl, here;
+	struct cpufreq_policy *policy;
+	unsigned int idx, here, cl, khz, floor, cap;
+	unsigned long delay, now;
+	bool force, attempted = false;
 	ktime_t t0;
 	int ret;
+
+	policy = cpufreq_cpu_get(0);
+	if (!policy)
+		return;
 
 	mutex_lock(&bl_mutex);
 	if (READ_ONCE(bl_frozen))
 		goto out;
 
-	idx = READ_ONCE(bl_want);
+again:
+	floor = READ_ONCE(policy->min);
+	cap = READ_ONCE(policy->max);
+	idx = bl_limit(READ_ONCE(bl_want), floor, cap);
 	cl = bl_cluster_of(idx);
 	here = exynos5420_cluster_current();
-	if (cl != here) {
-		t0 = ktime_get();
-		ret = exynos5420_cluster_migrate(cl);
-		last_switch_us = ktime_us_delta(ktime_get(), t0);
-		max_switch_us = max(max_switch_us, last_switch_us);
-		bl_last_switch = jiffies;
-		if (ret) {
-			switch_failures++;
-			pr_err("migration to %s failed: %d\n", bl[cl].name, ret);
-			goto out;
-		}
+	force = cap < bl_a15_min() || floor >= bl_a15_min();
+	delay = bl_delay(here, cl != here, force);
+
+	if (cl == here)
+		khz = BL_KHZ(bl_table[idx].driver_data);
+	else if (cl == EXYNOS5420_CLUSTER_KFC)
+		khz = bl_a15_min();
+	else
+		khz = bl[here].khz[bl[here].nr - 1];
+
+	if (bl_set_rate(here, khz)) {
+		bl_later(msecs_to_jiffies(20));
+		goto out;
+	}
+	if (cl == here) {
+		bl_retry = false;
+		bl_refused_in_row = 0;
+		goto out;
+	}
+
+	now = jiffies;
+	if (bl_retry && time_before(now, bl_retry_at))
+		delay = max(delay, bl_retry_at - now);
+	if (attempted && !delay) {
+		bl_later(0);
+		goto out;
+	}
+	if (delay) {
+		bl_later(delay);
+		goto out;
+	}
+
+	/* A request or cap may have changed during the voltage step. */
+	if (READ_ONCE(bl_frozen))
+		goto out;
+	if (idx != bl_limit(READ_ONCE(bl_want), READ_ONCE(policy->min),
+			    READ_ONCE(policy->max))) {
+		bl_later(0);
+		goto out;
+	}
+
+	t0 = ktime_get();
+	attempted = true;
+	ret = bl_migrate(cl);
+	last_switch_us = ktime_us_delta(ktime_get(), t0);
+	max_switch_us = max(max_switch_us, last_switch_us);
+	bl_retry = ret != 0;
+	if (ret == -EAGAIN) {
+		switches_refused++;
+		bl_refused_in_row = min(bl_refused_in_row + 1, 5U);
+		bl_retry_at = jiffies + msecs_to_jiffies(20 * bl_refused_in_row);
+	} else if (ret) {
+		switch_failures++;
+		pr_err_ratelimited("migration to %s failed: %d\n", bl[cl].name, ret);
+		bl_retry_at = jiffies + HZ;
+	} else {
+		bl_refused_in_row = 0;
+		bl_reset_demand();
 		if (cl == EXYNOS5420_CLUSTER_KFC)
 			switches_down++;
 		else
 			switches_up++;
-		pr_debug("on %s after %u us\n", bl[cl].name, last_switch_us);
 	}
 
-	/* the latest request, if it is for the cluster we are on now */
-	idx = READ_ONCE(bl_want);
-	here = exynos5420_cluster_current();
-	if (bl_cluster_of(idx) == here)
-		bl_set_rate(here, BL_KHZ(bl_table[idx].driver_data));
-	else
-		bl_queue(bl_cluster_of(idx));
+	/* Recheck both the limits and the latest request on the active side. */
+	if (!READ_ONCE(bl_frozen))
+		goto again;
 out:
 	mutex_unlock(&bl_mutex);
+	cpufreq_cpu_put(policy);
 }
 
-/* Back on the A15s (suspend, unload, disable); bl_mutex not held. */
-static int bl_to_a15(void)
+/* Back on the A15s (suspend, unload); bl_mutex not held. */
+static int bl_to_a15(unsigned int tries)
 {
 	int ret = 0;
 
 	cancel_delayed_work_sync(&bl_work);
 	mutex_lock(&bl_mutex);
 	if (exynos5420_cluster_current() != EXYNOS5420_CLUSTER_A15) {
-		bl_set_rate(EXYNOS5420_CLUSTER_KFC,
-			    bl[EXYNOS5420_CLUSTER_KFC].khz[bl[EXYNOS5420_CLUSTER_KFC].nr - 1]);
-		ret = exynos5420_cluster_migrate(EXYNOS5420_CLUSTER_A15);
-		bl_last_switch = jiffies;
+		while ((ret = bl_migrate(EXYNOS5420_CLUSTER_A15)) == -EAGAIN && --tries)
+			msleep(20);
 		if (ret) {
 			switch_failures++;
 			pr_err("migration to A15 failed: %d\n", ret);
@@ -286,45 +408,46 @@ static int bl_to_a15(void)
 			switches_up++;
 		}
 	}
+	bl_reset_demand();
 	mutex_unlock(&bl_mutex);
 	return ret;
-}
-
-static unsigned int bl_get(unsigned int cpu)
-{
-	unsigned int cl = exynos5420_cluster_current();
-	unsigned int khz = clk_get_rate(bl[cl].clk) / 1000;
-
-	return cl == EXYNOS5420_CLUSTER_KFC ? khz / 100 * kfc_scale_pct : khz;
 }
 
 static int bl_init(struct cpufreq_policy *policy)
 {
 	unsigned int cpu;
 
-	if (policy->cpu > 3)
+	if (policy->cpu > 3 || nr_cpu_ids != 4)
 		return -ENODEV;
 	for (cpu = 0; cpu < 4; cpu++)
 		cpumask_set_cpu(cpu, policy->cpus);
 	policy->freq_table = bl_table;
 	policy->cpuinfo.transition_latency = 140 * NSEC_PER_USEC;
 	policy->dvfs_possible_from_any_cpu = true;
-	bl_policy = policy;
+	/* The core tracks commands. Reading a park as a target loses reversals. */
+	policy->cur = bl_read_clock(exynos5420_cluster_current());
+	if (!policy->cur)
+		return -EIO;
+	WRITE_ONCE(bl_want, bl_limit(0, policy->cur, UINT_MAX));
+	bl_publish(exynos5420_cluster_current());
+	/* Prevent the core from installing the requested rate while parked. */
+	topology_set_scale_freq_source(&bl_scale_source, policy->cpus);
 	return 0;
 }
 
 static void bl_exit(struct cpufreq_policy *policy)
 {
-	bl_policy = NULL;
+	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_CPUFREQ,
+					 policy->related_cpus);
 }
 
 static struct cpufreq_driver bl_driver = {
 	.name		= "exynos5420-bl",
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
+			  CPUFREQ_NEED_UPDATE_LIMITS |
 			  CPUFREQ_IS_COOLING_DEV,
 	.verify		= cpufreq_generic_frequency_table_verify,
-	.target_index	= bl_target_index,
-	.get		= bl_get,
+	.target		= bl_target,
 	.init		= bl_init,
 	.exit		= bl_exit,
 };
@@ -345,21 +468,21 @@ static int bl_enable_set(const char *val, const struct kernel_param *kp)
  * boost_ms after the last event.  Events arrive in atomic context; the QoS
  * update sleeps, so it runs from a work item, at most every 50 ms.
  */
-static struct work_struct bl_boost_work;
-static struct delayed_work bl_unboost_work, bl_a15_end_work;
-static unsigned long bl_last_kick;
-static bool bl_boosting, bl_new_touch;
+static DEFINE_SPINLOCK(bl_input_lock);
+static struct delayed_work bl_boost_work;
+static unsigned long bl_first, bl_last;
+static bool bl_active, bl_input_ready;
 
 /* listed frequency of the lowest A15 OPP >= boost_a15_khz, 0 if none */
 static unsigned int bl_boost_a15_listed(void)
 {
 	unsigned int i;
 
-	if (!boost_a15_khz || !bl_table || !enable)
+	if (!READ_ONCE(boost_a15_khz) || !bl_table || !READ_ONCE(enable))
 		return 0;
 	for (i = 0; bl_table[i].frequency != CPUFREQ_TABLE_END; i++)
 		if (!(bl_table[i].driver_data & BL_KFC) &&
-		    BL_KHZ(bl_table[i].driver_data) >= boost_a15_khz)
+		    BL_KHZ(bl_table[i].driver_data) >= READ_ONCE(boost_a15_khz))
 			return bl_table[i].frequency;
 	return 0;
 }
@@ -368,64 +491,57 @@ static unsigned int bl_boost_listed(void)
 {
 	unsigned int i;
 
-	if (!boost_khz || !bl_table)
+	if (!READ_ONCE(boost_khz) || !bl_table)
 		return 0;
 	for (i = 0; bl_table[i].frequency != CPUFREQ_TABLE_END; i++)
 		if (bl_table[i].driver_data & BL_KFC &&
-		    BL_KHZ(bl_table[i].driver_data) >= boost_khz)
+		    BL_KHZ(bl_table[i].driver_data) >= READ_ONCE(boost_khz))
 			return bl_table[i].frequency;
 	return 0;
 }
 
-/*
- * The first input event of an interaction (none for boost_ms) may raise the
- * floor onto the A15s for boost_a15_ms (Samsung's touch booster did 1.6 GHz
- * for 130 ms, then the A7 at 1.3 GHz); later events of the same interaction
- * only hold the A7 floor, so a long scroll does not pin the A15s.
- */
+/* One writer owns both phases and the expiry of the input vote. */
 static void bl_boost_fn(struct work_struct *work)
 {
-	unsigned int a15;
+	unsigned long flags, now, first_end, end;
+	unsigned int floor = 0;
 
-	if (!bl_boost_req_added)
-		return;
-	if (xchg(&bl_new_touch, false) && (a15 = bl_boost_a15_listed())) {
-		WRITE_ONCE(bl_a15_until, jiffies + msecs_to_jiffies(boost_a15_ms));
-		freq_qos_update_request(&bl_boost_req, a15);
-		mod_delayed_work(system_wq, &bl_a15_end_work,
-				 msecs_to_jiffies(boost_a15_ms));
-	} else if (!time_before(jiffies, READ_ONCE(bl_a15_until))) {
-		freq_qos_update_request(&bl_boost_req, bl_boost_listed());
-	}
-	mod_delayed_work(system_wq, &bl_unboost_work,
-			 msecs_to_jiffies(max(boost_ms, boost_a15_ms)));
-}
+	spin_lock_irqsave(&bl_input_lock, flags);
+	now = jiffies;
+	first_end = bl_first + msecs_to_jiffies(READ_ONCE(boost_a15_ms));
+	end = bl_last + msecs_to_jiffies(READ_ONCE(boost_ms));
+	if (time_before(now, first_end))
+		floor = bl_boost_a15_listed();
+	if (floor)
+		end = first_end;
+	else if (time_before(now, end))
+		floor = bl_boost_listed();
+	else
+		bl_active = false;
+	if (bl_active && bl_input_ready)
+		queue_delayed_work(system_wq, &bl_boost_work, end - now);
+	spin_unlock_irqrestore(&bl_input_lock, flags);
 
-static void bl_a15_end_fn(struct work_struct *work)
-{
-	if (bl_boost_req_added && READ_ONCE(bl_boosting))
-		freq_qos_update_request(&bl_boost_req, bl_boost_listed());
-}
-
-static void bl_unboost_fn(struct work_struct *work)
-{
-	if (bl_boost_req_added)
-		freq_qos_update_request(&bl_boost_req, 0);
-	WRITE_ONCE(bl_boosting, false);
+	freq_qos_update_request(&bl_boost_req, floor);
 }
 
 static void bl_kick(void)
 {
-	unsigned long now = jiffies;
+	unsigned long flags, now;
 
-	/* bl_last_kick 0 = never: jiffies start 5 min before 0 (INITIAL_JIFFIES) */
-	if ((!boost_khz && !boost_a15_khz) || (READ_ONCE(bl_last_kick) &&
-	    time_before(now, READ_ONCE(bl_last_kick) + msecs_to_jiffies(50))))
-		return;
-	WRITE_ONCE(bl_last_kick, now ? now : 1);
-	if (!xchg(&bl_boosting, true))
-		WRITE_ONCE(bl_new_touch, true);
-	schedule_work(&bl_boost_work);
+	spin_lock_irqsave(&bl_input_lock, flags);
+	now = jiffies;
+	if (!bl_input_ready || (!READ_ONCE(boost_khz) && !READ_ONCE(boost_a15_khz)))
+		goto out;
+	if (bl_active && time_before(now, bl_last + msecs_to_jiffies(50)))
+		goto out;
+	if (!bl_active || time_after_eq(now, bl_last + msecs_to_jiffies(READ_ONCE(boost_ms))))
+		bl_first = now;
+	bl_active = true;
+	bl_last = now;
+	mod_delayed_work(system_wq, &bl_boost_work, 0);
+out:
+	spin_unlock_irqrestore(&bl_input_lock, flags);
 }
 
 static int bl_kick_set(const char *val, const struct kernel_param *kp)
@@ -503,14 +619,16 @@ static int bl_pm_notify(struct notifier_block *nb, unsigned long ev, void *p)
 	case PM_SUSPEND_PREPARE:
 		/* the suspend path switches CPU0 itself and resumes on the A15s */
 		WRITE_ONCE(bl_frozen, true);
-		if (bl_to_a15()) {
+		if (bl_to_a15(5)) {
 			/* no PM_POST_SUSPEND for the notifier that failed */
 			WRITE_ONCE(bl_frozen, false);
+			bl_request();
 			return NOTIFY_BAD;
 		}
 		break;
 	case PM_POST_SUSPEND:
 		WRITE_ONCE(bl_frozen, false);
+		bl_request();
 		break;
 	}
 	return NOTIFY_OK;
@@ -632,15 +750,19 @@ static int bl_probe(struct platform_device *pdev)
 		bl_table[n].frequency = a15->khz[i];
 		bl_table[n].driver_data = a15->khz[i];
 	}
+	bl_max_khz = bl_table[n - 1].frequency;
 	bl_table[n].frequency = CPUFREQ_TABLE_END;
 
 	INIT_DELAYED_WORK(&bl_work, bl_work_fn);
-	bl_last_switch = jiffies;
+	bl_reset_demand();
+	WRITE_ONCE(bl_frozen, false);
 	ret = register_pm_notifier(&bl_pm_nb);
 	if (ret)
 		goto put;
 	ret = cpufreq_register_driver(&bl_driver);
 	if (ret) {
+		WRITE_ONCE(bl_frozen, true);
+		cancel_delayed_work_sync(&bl_work);
 		unregister_pm_notifier(&bl_pm_nb);
 		goto put;
 	}
@@ -655,9 +777,11 @@ static int bl_probe(struct platform_device *pdev)
 		bl_boost_req_added = ret >= 0;
 		cpufreq_cpu_put(policy);
 	}
-	INIT_WORK(&bl_boost_work, bl_boost_fn);
-	INIT_DELAYED_WORK(&bl_unboost_work, bl_unboost_fn);
-	INIT_DELAYED_WORK(&bl_a15_end_work, bl_a15_end_fn);
+	INIT_DELAYED_WORK(&bl_boost_work, bl_boost_fn);
+	spin_lock_irq(&bl_input_lock);
+	bl_active = false;
+	bl_input_ready = bl_boost_req_added;
+	spin_unlock_irq(&bl_input_lock);
 	bl_input_registered = !input_register_handler(&bl_input_handler);
 	pr_info("A7 %u-%u MHz (as %u-%u), A15 %u-%u MHz, %s\n",
 		kfc->khz[0] / 1000, kfc->khz[kfc->nr - 1] / 1000,
@@ -681,11 +805,12 @@ static void bl_remove(struct platform_device *pdev)
 	if (bl_input_registered)
 		input_unregister_handler(&bl_input_handler);
 	bl_input_registered = false;
-	cancel_work_sync(&bl_boost_work);
-	cancel_delayed_work_sync(&bl_unboost_work);
-	cancel_delayed_work_sync(&bl_a15_end_work);
+	spin_lock_irq(&bl_input_lock);
+	bl_input_ready = false;
+	spin_unlock_irq(&bl_input_lock);
+	cancel_delayed_work_sync(&bl_boost_work);
 	WRITE_ONCE(bl_frozen, true);
-	bl_to_a15();
+	bl_to_a15(50);
 	if (bl_boost_req_added)
 		freq_qos_remove_request(&bl_boost_req);
 	bl_boost_req_added = false;
@@ -693,6 +818,7 @@ static void bl_remove(struct platform_device *pdev)
 		freq_qos_remove_request(&bl_min_req);
 	bl_min_req_added = false;
 	cpufreq_unregister_driver(&bl_driver);
+	cancel_delayed_work_sync(&bl_work);
 	unregister_pm_notifier(&bl_pm_nb);
 	kfree(bl_table);
 	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_KFC], NULL);
@@ -713,12 +839,18 @@ static int __init bl_cpufreq_init(void)
 
 	if (!exynos5420_bl_cpufreq_wanted())
 		return -ENODEV;
+	bl_wq = alloc_workqueue("bl-cpufreq", WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (!bl_wq)
+		return -ENOMEM;
 	ret = platform_driver_register(&bl_platform_driver);
-	if (ret)
+	if (ret) {
+		destroy_workqueue(bl_wq);
 		return ret;
+	}
 	bl_pdev = platform_device_register_simple("exynos5420-bl-cpufreq", -1, NULL, 0);
 	if (IS_ERR(bl_pdev)) {
 		platform_driver_unregister(&bl_platform_driver);
+		destroy_workqueue(bl_wq);
 		return PTR_ERR(bl_pdev);
 	}
 	return 0;
@@ -729,6 +861,7 @@ static void __exit bl_cpufreq_exit(void)
 {
 	platform_device_unregister(bl_pdev);
 	platform_driver_unregister(&bl_platform_driver);
+	destroy_workqueue(bl_wq);
 }
 module_exit(bl_cpufreq_exit);
 

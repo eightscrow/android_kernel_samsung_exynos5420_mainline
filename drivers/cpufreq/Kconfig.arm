@@ -86,6 +86,7 @@ config ARM_BRCMSTB_AVS_CPUFREQ
 config ARM_EXYNOS5420_BL_CPUFREQ
 	tristate "Exynos5420 A15/A7 cluster-migrating cpufreq (no CCI)"
 	depends on ARCH_EXYNOS && PM_SLEEP && HOTPLUG_CPU
+	depends on ARM_CPU_TOPOLOGY && !BL_SWITCHER
 	depends on PM_OPP && OF && INPUT
 	help
 	  cpufreq for Exynos5420 boards whose firmware runs without the CCI
