@@ -1153,27 +1153,16 @@ static const struct samsung_gate_clock exynos5x_gate_clks[] __initconst = {
 	GATE(CLK_SCLK_GSCL_WB, "sclk_gscl_wb", "mout_user_aclk333_432_gscl",
 			GATE_TOP_SCLK_GSCL, 7, 0, 0),
 
-	GATE(CLK_FIMC_3AA, "fimc_3aa", "aclk333_432_gscl",
-			GATE_IP_GSCL0, 4, 0, 0),
-	GATE(CLK_FIMC_LITE0, "fimc_lite0", "aclk333_432_gscl",
-			GATE_IP_GSCL0, 5, 0, 0),
-	GATE(CLK_FIMC_LITE1, "fimc_lite1", "aclk333_432_gscl",
-			GATE_IP_GSCL0, 6, 0, 0),
-
-	GATE(CLK_SMMU_3AA, "smmu_3aa", "dout_gscl_blk_333",
-			GATE_IP_GSCL1, 2, 0, 0),
 	GATE(CLK_SMMU_FIMCL0, "smmu_fimcl0", "dout_gscl_blk_333",
-			GATE_IP_GSCL1, 3, 0, 0),
+			GATE_IP_GSCL1, 3, CLK_IS_CRITICAL, 0),
 	GATE(CLK_SMMU_FIMCL1, "smmu_fimcl1", "dout_gscl_blk_333",
-			GATE_IP_GSCL1, 4, 0, 0),
-	GATE(CLK_GSCL_WA, "gscl_wa", "sclk_gscl_wa", GATE_IP_GSCL1, 12,
+			GATE_IP_GSCL1, 4, CLK_IS_CRITICAL, 0),
+	GATE(0, "gscl_wa_pclk", "sclk_gscl_wa", GATE_IP_GSCL1, 18,
+			CLK_IS_CRITICAL, 0),
+	GATE(CLK_GSCL_WA, "gscl_wa", "gscl_wa_pclk", GATE_IP_GSCL1, 12,
 			CLK_IS_CRITICAL, 0),
 	GATE(CLK_GSCL_WB, "gscl_wb", "sclk_gscl_wb", GATE_IP_GSCL1, 13,
 			CLK_IS_CRITICAL, 0),
-	GATE(CLK_SMMU_FIMCL3, "smmu_fimcl3", "dout_gscl_blk_333",
-			GATE_IP_GSCL1, 16, 0, 0),
-	GATE(CLK_FIMC_LITE3, "fimc_lite3", "aclk333_432_gscl",
-			GATE_IP_GSCL1, 17, 0, 0),
 
 	/* ISP */
 	GATE(CLK_SCLK_UART_ISP, "sclk_uart_isp", "dout_uart_isp",
@@ -1252,17 +1241,37 @@ static const struct samsung_div_clock exynos5x_gsc_div_clks[] __initconst = {
 static const struct samsung_gate_clock exynos5x_gsc_gate_clks[] __initconst = {
 	GATE(CLK_GSCL0, "gscl0", "aclk300_gscl", GATE_IP_GSCL0, 0, 0, 0),
 	GATE(CLK_GSCL1, "gscl1", "aclk300_gscl", GATE_IP_GSCL0, 1, 0, 0),
+	GATE(CLK_FIMC_3AA, "fimc_3aa", "aclk333_432_gscl",
+			GATE_IP_GSCL0, 4, 0, 0),
+	GATE(0, "fimc_lite0_bus", "aclk333_432_gscl",
+			GATE_IP_GSCL0, 20, 0, 0),
+	GATE(0, "fimc_lite0_pclk", "fimc_lite0_bus",
+			GATE_IP_GSCL0, 10, 0, 0),
+	GATE(CLK_FIMC_LITE0, "fimc_lite0", "fimc_lite0_pclk",
+			GATE_IP_GSCL0, 5, 0, 0),
+	GATE(0, "fimc_lite1_pclk", "aclk333_432_gscl",
+			GATE_IP_GSCL0, 11, 0, 0),
+	GATE(CLK_FIMC_LITE1, "fimc_lite1", "fimc_lite1_pclk",
+			GATE_IP_GSCL0, 6, 0, 0),
+	GATE(CLK_SMMU_3AA, "smmu_3aa", "dout_gscl_blk_333",
+			GATE_IP_GSCL1, 2, 0, 0),
 	GATE(CLK_SMMU_GSCL0, "smmu_gscl0", "dout_gscl_blk_300",
 			GATE_IP_GSCL1, 6, 0, 0),
 	GATE(CLK_SMMU_GSCL1, "smmu_gscl1", "dout_gscl_blk_300",
 			GATE_IP_GSCL1, 7, 0, 0),
+	GATE(CLK_SMMU_FIMCL3, "smmu_fimcl3", "dout_gscl_blk_333",
+			GATE_IP_GSCL1, 16, 0, 0),
+	GATE(CLK_FIMC_LITE3, "fimc_lite3", "aclk333_432_gscl",
+			GATE_IP_GSCL1, 17, 0, 0),
 };
 
 static struct exynos5_subcmu_reg_dump exynos5x_gsc_suspend_regs[] = {
-	{ GATE_IP_GSCL0, 0x3, 0x3 },	/* GSC gates */
-	{ GATE_IP_GSCL1, 0xc0, 0xc0 },	/* GSC gates */
-	{ SRC_TOP5, 0, BIT(28) },	/* MUX mout_user_aclk300_gscl */
-	{ DIV2_RATIO0, 0, 0x30 },	/* DIV dout_gscl_blk_300 */
+	/* Supply the scaler and camera clocks during the power transition. */
+	{ GATE_IP_GSCL0, GENMASK(31, 0), GENMASK(31, 0) },
+	{ GATE_IP_GSCL1, GENMASK(18, 0), GENMASK(18, 0) },
+	{ SRC_TOP5, 0, BIT(28) },	/* mout_user_aclk300_gscl */
+	{ SRC_TOP4, 0, BIT(0) },	/* mout_user_aclk333_432_gscl */
+	{ DIV2_RATIO0, 0, GENMASK(5, 4) }, /* dout_gscl_blk_300 */
 };
 
 static const struct samsung_gate_clock exynos5x_g3d_gate_clks[] __initconst = {
