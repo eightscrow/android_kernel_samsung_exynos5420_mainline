@@ -495,6 +495,12 @@ static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
 		return -ENODATA;
 	}
 
+	if (!pskb_may_pull(skb, ETH_HLEN)) {
+		(*ifp)->ndev->stats.rx_errors++;
+		brcmu_pkt_buf_free_skb(skb);
+		return -ENODATA;
+	}
+
 	skb->protocol = eth_type_trans(skb, (*ifp)->ndev);
 	return 0;
 }
