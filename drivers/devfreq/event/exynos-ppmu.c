@@ -26,10 +26,6 @@ enum exynos_ppmu_type {
 	EXYNOS_TYPE_PPMU_V2,
 };
 
-struct exynos_ppmu_data {
-	struct clk *clk;
-};
-
 struct exynos_ppmu {
 	struct devfreq_event_dev **edev;
 	struct devfreq_event_desc *desc;
@@ -38,7 +34,6 @@ struct exynos_ppmu {
 	struct device *dev;
 	struct regmap *regmap;
 
-	struct exynos_ppmu_data ppmu;
 	enum exynos_ppmu_type ppmu_type;
 };
 
@@ -626,12 +621,6 @@ static int exynos_ppmu_parse_dt(struct platform_device *pdev,
 		return PTR_ERR(info->regmap);
 	}
 
-	info->ppmu.clk = devm_clk_get(dev, "ppmu");
-	if (IS_ERR(info->ppmu.clk)) {
-		info->ppmu.clk = NULL;
-		dev_warn(dev, "cannot get PPMU clock\n");
-	}
-
 	ret = of_get_devfreq_events(np, info);
 	if (ret < 0) {
 		dev_err(dev, "failed to parse exynos ppmu dt node\n");
@@ -643,9 +632,11 @@ static int exynos_ppmu_parse_dt(struct platform_device *pdev,
 
 static int exynos_ppmu_probe(struct platform_device *pdev)
 {
+	struct device *dev = &pdev->dev;
 	struct exynos_ppmu *info;
 	struct devfreq_event_dev **edev;
 	struct devfreq_event_desc *desc;
+	struct clk *clk;
 	int i, ret = 0, size;
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
@@ -663,13 +654,21 @@ static int exynos_ppmu_probe(struct platform_device *pdev)
 	}
 	desc = info->desc;
 
+	if (device_property_present(dev, "clocks") ||
+	    device_property_present(dev, "clock-names"))
+		clk = devm_clk_get_enabled(dev, "ppmu");
+	else
+		clk = devm_clk_get_optional_enabled(dev, "ppmu");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk),
+				     "failed to enable PPMU clock\n");
+
 	size = sizeof(struct devfreq_event_dev *) * info->num_events;
 	info->edev = devm_kzalloc(&pdev->dev, size, GFP_KERNEL);
 	if (!info->edev)
 		return -ENOMEM;
 
 	edev = info->edev;
-	platform_set_drvdata(pdev, info);
 
 	for (i = 0; i < info->num_events; i++) {
 		edev[i] = devm_devfreq_event_add_edev(&pdev->dev, &desc[i]);
@@ -683,25 +682,11 @@ static int exynos_ppmu_probe(struct platform_device *pdev)
 			dev_name(&pdev->dev), desc[i].name);
 	}
 
-	ret = clk_prepare_enable(info->ppmu.clk);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to prepare ppmu clock\n");
-		return ret;
-	}
-
 	return 0;
-}
-
-static void exynos_ppmu_remove(struct platform_device *pdev)
-{
-	struct exynos_ppmu *info = platform_get_drvdata(pdev);
-
-	clk_disable_unprepare(info->ppmu.clk);
 }
 
 static struct platform_driver exynos_ppmu_driver = {
 	.probe	= exynos_ppmu_probe,
-	.remove = exynos_ppmu_remove,
 	.driver = {
 		.name	= "exynos-ppmu",
 		.of_match_table = exynos_ppmu_id_match,
