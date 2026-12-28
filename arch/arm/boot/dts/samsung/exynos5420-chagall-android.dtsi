@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Android on the Samsung Galaxy Tab S 10.5 (Chagall), included last by
+ * exynos5420-chagall-{lte,wifi}-android.dts.
+ *
+ * SBOOT appends its own command line after the DT bootargs
+ * (ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND); for androidboot.* the first value
+ * wins. SBOOT's part is about 800 bytes and the kernel drops it whole
+ * when the sum exceeds COMMAND_LINE_SIZE (1024), so the bootargs of the
+ * board files stay below 228 bytes.
+ */
+
+#include <dt-bindings/thermal/thermal.h>
+
+/*
+ * The clusters cannot run at the same time, so Linux has four CPUs. They move
+ * to the A7 cores under light load; cpu@100 describes the clock, supply and
+ * operating points of that cluster and is no CPU of its own.
+ */
+&{/cpus} {
+	/delete-node/ cpu@101;
+	/delete-node/ cpu@102;
+	/delete-node/ cpu@103;
+	cpu-map {
+		/delete-node/ cluster1;
+	};
+};
+
+&cpu4 {
+	status = "fail";
+};
+
+&arm_a7_pmu {
+	/delete-property/ interrupt-affinity;
+	status = "disabled";
+};
+
+/* adb through the micro-USB port */
+&usbdrd_dwc3_0 {
+	maximum-speed = "high-speed";
+};
+
+/* The vendor kernel pulls the PMIC interrupt line up */
+&s2mps11_irq {
+	samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+};
+
+/* The clock limit of the vendor kernel; the ASV driver sets the voltage */
+&cluster_a15_opp_table {
+	opp-1900000000 {
+		opp-hz = /bits/ 64 <1900000000>;
+		opp-microvolt = <1300000 1300000 1500000>;
+		clock-latency-ns = <140000>;
+	};
+};
+
+/*
+ * Passive cooling: the trip points of the SoC only define active trips (no
+ * fan) and the critical shutdown, so without these maps nothing slows the
+ * A15 cluster or the GPU before the shutdown. Temperatures and limits are
+ * those of the vendor kernel, which shuts down at 115 C.
+ */
+#define CHAGALL_TRIP(label, temp)					\
+	label {								\
+		temperature = <temp>;					\
+		hysteresis = <2000>;					\
+		type = "passive";					\
+	}
+
+#define CHAGALL_PASSIVE(zone, n, dev, s1, s2, s3)			\
+&zone {									\
+	polling-delay-passive = <250>;					\
+	trips {								\
+		n##_refresh: cpu-alert-0 {				\
+		};							\
+		CHAGALL_TRIP(n##_warm: warm, 90000);			\
+		CHAGALL_TRIP(n##_hot: hot, 95000);			\
+		CHAGALL_TRIP(n##_limit: limit, 100000);			\
+		cpu-crit-0 {						\
+			temperature = <115000>;				\
+		};							\
+	};								\
+	cooling-maps {							\
+		map-refresh {						\
+			trip = <&n##_refresh>;				\
+			cooling-device = <&dram_refresh 1 1>;		\
+		};							\
+		map-warm {						\
+			trip = <&n##_warm>;				\
+			cooling-device = <&dev 0 s1>;			\
+		};							\
+		map-hot {						\
+			trip = <&n##_hot>;				\
+			cooling-device = <&dev s1 s2>;			\
+		};							\
+		map-limit {						\
+			trip = <&n##_limit>;				\
+			cooling-device = <&dev s2 s3>;			\
+		};							\
+	};								\
+}
+
+/* From 75 C 1800 MHz, then 1700 and 1200 MHz, then the A7 cluster */
+#define CHAGALL_PASSIVE_CPU(zone, n)					\
+	CHAGALL_PASSIVE(zone, n, cpu0, 2, 7, 12);			\
+&zone {									\
+	trips {								\
+		CHAGALL_TRIP(n##_top: top, 75000);			\
+	};								\
+	cooling-maps {							\
+		map-top {						\
+			trip = <&n##_top>;				\
+			cooling-device = <&cpu0 0 1>;			\
+		};							\
+	};								\
+}
+
+CHAGALL_PASSIVE_CPU(cpu0_thermal, cpu0_trip);
+CHAGALL_PASSIVE_CPU(cpu1_thermal, cpu1_trip);
+CHAGALL_PASSIVE_CPU(cpu2_thermal, cpu2_trip);
+CHAGALL_PASSIVE_CPU(cpu3_thermal, cpu3_trip);
+/* 532, 420 and 177 MHz */
+CHAGALL_PASSIVE(gpu_thermal, gpu_trip, gpu, 1, 3, 6);
+
+/*
+ * The boot loader leaves CNTVOFF of the A7 cores unset, and the kernel runs in
+ * non-secure SVC mode, where it cannot set it: the virtual counter jumps when
+ * the CPUs change the cluster. The physical counter is the same for all.
+ */
+&timer {
+	arm,cpu-registers-not-fw-configured;
+};

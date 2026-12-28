@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Android on the Samsung Galaxy Tab S 10.5 Wi-Fi (SM-T800)
+ */
+
+#include "exynos5420-chagall-wifi.dts"
+#include "exynos5420-chagall-android.dtsi"
+
+/ {
+	chosen {
+		bootargs = "firmware_class.path=/vendor/firmware androidboot.hardware=chagallwifi androidboot.boot_devices=soc/12200000.mmc androidboot.selinux=enforcing androidboot.init_fatal_reboot_target=recovery";
+	};
+};

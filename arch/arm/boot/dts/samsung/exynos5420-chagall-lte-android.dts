@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Android on the Samsung Galaxy Tab S 10.5 LTE (SM-T805)
+ */
+
+#include "exynos5420-chagall-lte.dts"
+#include "exynos5420-chagall-android.dtsi"
+#include "exynos5420-chagall-lte-sleep-pins.dtsi"
+
+/ {
+	chosen {
+		bootargs = "firmware_class.path=/vendor/firmware androidboot.hardware=chagalllte androidboot.boot_devices=soc/12200000.mmc androidboot.selinux=enforcing androidboot.init_fatal_reboot_target=recovery";
+	};
+};
+
+/*
+ * A restart boots Android even when the cable is in: SBOOT reads a normal
+ * boot from INFORM3 and, from INFORM2, that the power-off charger screen is
+ * not wanted (vendor sec-reboot values).
+ */
+&pmu_system_controller {
+	reboot-mode {
+		mode-android = <0x12345670>;
+		mode-restart = <0x12345670>;
+	};
+
+	reboot-mode-lpm {
+		compatible = "syscon-reboot-mode";
+		offset = <0x808>;
+		mode-android = <0x12345678>;
+		mode-restart = <0x12345678>;
+	};
+};
+
+/* The touchscreen can wake the tablet, as with the vendor kernel */
+&touchscreen {
+	wakeup-source;
+};
+
+&ldo24_reg {
+	regulator-state-mem {
+		/delete-property/ regulator-off-in-suspend;
+		regulator-on-in-suspend;
+	};
+};
+
+&ldo32_reg {
+	regulator-state-mem {
+		/delete-property/ regulator-off-in-suspend;
+		regulator-on-in-suspend;
+	};
+};

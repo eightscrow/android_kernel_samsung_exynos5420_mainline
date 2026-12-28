@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung Galaxy Tab S 10.5 LTE (SM-T805)
+ *
+ * Copyright (c) 2012-2013 Samsung Electronics Co., Ltd.
+ *		http://www.samsung.com
+ * Copyright (c) 2022 Henrik Grimler
+ * Copyright (c) 2026 eightscrow
+ */
+
+/dts-v1/;
+
+#include "exynos5420-chagall-common.dtsi"
+
+/ {
+	model = "Samsung Galaxy Tab S 10.5 LTE";
+	compatible = "samsung,chagall-lte", "samsung,exynos5420", "samsung,exynos5";
+
+	/* on the second port of the USB 2.0 host */
+	modem {
+		compatible = "intel,xmm7160";
+		samsung,ehci = <&usbhost2>;
+		clocks = <&s2mps11_osc S2MPS11_CLK_CP>;
+		phys = <&usb2_phy 1>;
+		phone-on-gpios = <&gpg1 4 GPIO_ACTIVE_HIGH>;
+		cp-pmu-reset-gpios = <&gpg0 4 GPIO_ACTIVE_LOW>;
+		reset-request-gpios = <&gpj4 1 GPIO_ACTIVE_LOW>;
+		host-wakeup-gpios = <&gpx1 2 GPIO_ACTIVE_LOW>;
+		slave-wakeup-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;
+		active-state-gpios = <&gpg1 7 GPIO_ACTIVE_HIGH>;
+		suspend-request-gpios = <&gpg1 3 GPIO_ACTIVE_HIGH>;
+		cp-active-gpios = <&gpx2 7 GPIO_ACTIVE_HIGH>;
+		ap-active-gpios = <&gpd1 2 GPIO_ACTIVE_HIGH>;
+		ap-dump-gpios = <&gpg1 6 GPIO_ACTIVE_HIGH>;
+		cp-dump-gpios = <&gpx2 6 GPIO_ACTIVE_HIGH>;
+		wakeup-source;
+	};
+};
+
+/* the modem is behind HSIC, nothing is on the other HSIC port */
+&usbhost2 {
+	phy-names = "host", "hsic0";
+	phys = <&usb2_phy 0>, <&usb2_phy 1>;
+};
+
+&ldo12_reg {
+	regulator-state-mem {
+		/delete-property/ regulator-on-in-suspend;
+		regulator-off-in-suspend;
+	};
+};
