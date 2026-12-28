@@ -1,5 +1,11 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Samsung Electronics Dynamic AID for AMOLED.
+ *
+ * Copyright (c) 2013 Samsung Electronics
+ */
 #ifndef __DYNAMIC_AID_H
-#define __DYNAMIC_AID_H __FILE__
+#define __DYNAMIC_AID_H
 
 enum {
 	CI_RED,
@@ -36,6 +42,6 @@ struct dynamic_aid_param_t {
 	const struct rgb_t	(*offset_color)[];
 };
 
-extern int dynamic_aid(struct dynamic_aid_param_t d_aid, int **gamma);
+int dynamic_aid(struct dynamic_aid_param_t d_aid, int **gamma);
 
 #endif /* __DYNAMIC_AID_H */

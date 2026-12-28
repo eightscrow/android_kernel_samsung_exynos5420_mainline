@@ -1,8 +1,15 @@
-#ifndef __DYNAMIC_AID_XXXX_H
-#define __DYNAMIC_AID_XXXX_H __FILE__
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Samsung S6TNMR7 dimming tables, for panels from revision 6 on
+ *
+ * Copyright (c) 2013-2014 Samsung Electronics
+ */
+#ifndef __DYNAMIC_AID_S6TNMR7_H
+#define __DYNAMIC_AID_S6TNMR7_H
 
 #include "dynamic_aid.h"
 #include "dynamic_aid_gamma_curve.h"
+#include "mdnie_lite_table_ch.h"
 
 enum {
 	IV_VT,
@@ -198,15 +205,11 @@ static const struct formular_t gamma_formula[IV_MAX] =
 static const int vt_voltage_value[] =
 {0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 138, 148, 158, 168, 178, 186};
 
-
-
 static const int vregout_voltage_table[IBRIGHTNESS_MAX] =
 {
 	6520, /* VREG_OUT x 1000 */
 	261000 /* VREFH_OUT x 100000 */
 };
-static const int *pvregout_voltage_table = vregout_voltage_table;
-
 
 static const int brightness_base_table[IBRIGHTNESS_MAX] =
 {
@@ -273,8 +276,6 @@ static const int brightness_base_table[IBRIGHTNESS_MAX] =
 	287,  /*IBRIGHTNESS_282NT */
 	300,  /*IBRIGHTNESS_300NT */
 };
-const int *pbrightness_base_table = brightness_base_table;
-
 
 static const int *gamma_curve_tables[IBRIGHTNESS_MAX] =
 {
@@ -410,7 +411,6 @@ static const unsigned char aor_cmd[IBRIGHTNESS_MAX][3] =
 	{0x85, 0x06,0x00}, /* IBRIGHTNESS_282NT */
 	{0x85, 0x06,0x00}  /* IBRIGHTNESS_300NT */
 };
-const unsigned char (*paor_cmd)[3] = aor_cmd;
 
 static const int offset_gradation[IBRIGHTNESS_MAX][IV_MAX] =
 {	/* V0 ~ V255 */
@@ -477,7 +477,6 @@ static const int offset_gradation[IBRIGHTNESS_MAX][IV_MAX] =
 	{0,0,0,-1,-1,-1,-1,1,1,0},	 /*IBRIGHTNESS_282NT  */
 	{0,0,0,0,0,0,0,0,0,0}	 /*IBRIGHTNESS_300NT  */
 };
-const int (*poffset_gradation)[IV_MAX] = offset_gradation;
 
 static const struct rgb_t offset_color[IBRIGHTNESS_MAX][IV_MAX] =
 {	/* V0 ~ V255 */
@@ -545,6 +544,30 @@ static const struct rgb_t offset_color[IBRIGHTNESS_MAX][IV_MAX] =
 	{{{0,0,0}},{{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}, {{0,0,0}}},/* IBRIGHTNESS_300NT */
 
 };
-const struct rgb_t (*poffset_color)[IV_MAX] = offset_color;
 
-#endif /* __DYNAMIC_AID_XXXX_D_H */
+/* ELVSS up to a luminance, in the column for ACL off */
+static const struct {
+	unsigned int nits;
+	u8 value;
+} elvss_table[] = {
+	{ 105, 0x1f },
+	{ 111, 0x1f },
+	{ 119, 0x1f },
+	{ 126, 0x1f },
+	{ 134, 0x1f },
+	{ 143, 0x1e },
+	{ 152, 0x1d },
+	{ 162, 0x1d },
+	{ 172, 0x1d },
+	{ 183, 0x1d },
+	{ 195, 0x1d },
+	{ 207, 0x1d },
+	{ 220, 0x1d },
+	{ 234, 0x1d },
+	{ 249, 0x1c },
+	{ 265, 0x1b },
+	{ 282, 0x1a },
+	{ 300, 0x19 },
+};
+
+#endif /* __DYNAMIC_AID_S6TNMR7_H */

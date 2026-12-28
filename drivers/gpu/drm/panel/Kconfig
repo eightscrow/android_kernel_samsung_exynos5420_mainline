@@ -774,6 +774,16 @@ config DRM_PANEL_SAMSUNG_LD9040
 	depends on BACKLIGHT_CLASS_DEVICE
 	select VIDEOMODE_HELPERS
 
+config DRM_PANEL_SAMSUNG_S6TNMR7
+	tristate "Samsung S6TNMR7 panel of the Galaxy Tab S 10.5"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  The 10.5 inch 2560x1600 AMOLED of the Samsung Galaxy Tab S, whose
+	  S6TNMR7 takes compressed frames over MIPI DSI. Say Y or M to build
+	  the driver, which also controls the brightness.
+
 config DRM_PANEL_SAMSUNG_S6E3FA7
 	tristate "Samsung S6E3FA7 panel driver"
 	depends on OF

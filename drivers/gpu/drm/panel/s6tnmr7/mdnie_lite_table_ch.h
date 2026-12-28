@@ -1,4 +1,13 @@
-static unsigned char AUTO_UI_1[] = {
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Samsung S6TNMR7 mDNIe AUTO UI register tables
+ *
+ * Copyright (c) 2014-2015 Samsung Electronics
+ */
+#ifndef __MDNIE_LITE_TABLE_CH_H
+#define __MDNIE_LITE_TABLE_CH_H
+
+static const unsigned char AUTO_UI_1[] = {
 	/* start */
 	0xBA, // Start offset 0x0982, base B1h
 	0x03, // data_width 00  lce_module 0  lcd_bypass 0  lcd_roi 00  algo_module 1  algo_bypass 1
@@ -85,7 +94,7 @@ static unsigned char AUTO_UI_1[] = {
 	0xff, // curve_24_a
 };
 
-static unsigned char AUTO_UI_2[] = {
+static const unsigned char AUTO_UI_2[] = {
 	0xBA, // Start offset 0x09D4, base B1h
 	0x05, // ascr_strength 00000  ascr_on 1  skin_cb 01
 	0x9e, // skin_cb 100111  skin_cr 10
@@ -143,3 +152,5 @@ static unsigned char AUTO_UI_2[] = {
 	0x0f, // reserved 0000  vsync_mask 1111
 	/* end */
 };
+
+#endif /* __MDNIE_LITE_TABLE_CH_H */

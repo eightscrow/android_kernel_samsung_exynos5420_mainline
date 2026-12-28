@@ -1,21 +1,16 @@
-/* linux/drivers/video/backlight/dynamic_aid.c
- *
+// SPDX-License-Identifier: GPL-2.0-only
+/*
  * Samsung Electronics Dynamic AID for AMOLED.
  *
  * Copyright (c) 2013 Samsung Electronics
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 as
- * published by the Free Software Foundation.
-*/
+ * From drivers/video/backlight/dynamic_aid.c of Samsung's Linux 3.4.
+ */
 
-#include <linux/module.h>
-#include <linux/kernel.h>
-#include <linux/slab.h>
 #include <linux/errno.h>
-#include <linux/mutex.h>
-#include <linux/wait.h>
-#include <linux/ctype.h>
+#include <linux/math64.h>
+#include <linux/printk.h>
+#include <linux/slab.h>
 
 #include "dynamic_aid.h"
 
@@ -443,37 +438,31 @@ int dynamic_aid(struct dynamic_aid_param_t param, int **gamma)
 
 	d_aid.point_voltages = kzalloc(sizeof(struct rgb64_t)*d_aid.iv_max, GFP_KERNEL);
 	if (!d_aid.point_voltages) {
-		printk(KERN_ERR "failed to allocate point_voltages\n");
 		ret = -ENOMEM;
 		goto error1;
 	}
 	d_aid.output_voltages = kzalloc(sizeof(struct rgb64_t)*(d_aid.iv_top+1), GFP_KERNEL);
 	if (!d_aid.output_voltages) {
-		printk(KERN_ERR "failed to allocate output_voltages\n");
 		ret = -ENOMEM;
 		goto error2;
 	}
 	d_aid.l_value = kzalloc(sizeof(int)*d_aid.iv_max, GFP_KERNEL);
 	if (!d_aid.l_value) {
-		printk(KERN_ERR "failed to allocate l_value\n");
 		ret = -ENOMEM;
 		goto error3;
 	}
 	d_aid.l_lookup_table = kzalloc(sizeof(int)*(d_aid.iv_top+1), GFP_KERNEL);
 	if (!d_aid.l_lookup_table) {
-		printk(KERN_ERR "failed to allocate l_lookup_table\n");
 		ret = -ENOMEM;
 		goto error4;
 	}
 	d_aid.m_gray = kzalloc(sizeof(int)*d_aid.iv_max, GFP_KERNEL);
 	if (!d_aid.m_gray) {
-		printk(KERN_ERR "failed to allocate m_gray\n");
 		ret = -ENOMEM;
 		goto error5;
 	}
 	d_aid.m_voltage = kzalloc(sizeof(struct rgb64_t)*d_aid.iv_max, GFP_KERNEL);
 	if (!d_aid.m_voltage) {
-		printk(KERN_ERR "failed to allocate m_voltage\n");
 		ret = -ENOMEM;
 		goto error6;
 	}
@@ -486,7 +475,6 @@ int dynamic_aid(struct dynamic_aid_param_t param, int **gamma)
 	if (ret)
 		goto error7;
 
-	printk(KERN_INFO "Dynamic Aid Finished !\n");
 
 error7:
 	kfree(d_aid.m_voltage);
