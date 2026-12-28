@@ -10,6 +10,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
@@ -18,8 +19,10 @@
 #include <linux/irq.h>
 #include <linux/leds.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 
 #define TM2_TOUCHKEY_DEV_NAME		"tm2-touchkey"
@@ -46,6 +49,10 @@ struct tm2_touchkey_data {
 	struct i2c_client *client;
 	struct input_dev *input_dev;
 	struct led_classdev led_dev;
+	struct mutex led_lock; /* Serializes LED commands and protects led_on. */
+	bool led_on;
+	bool irq_disabled;
+	bool powered;
 	struct regulator *vdd;
 	struct regulator_bulk_data regulators[3];
 	const struct touchkey_variant *variant;
@@ -82,39 +89,64 @@ static const struct touchkey_variant tc360_touchkey_variant = {
 	.cmd_led_off = TM2_TOUCHKEY_CMD_LED_OFF,
 };
 
+static int tm2_touchkey_write_led(struct tm2_touchkey_data *touchkey, bool on)
+{
+	const struct touchkey_variant *variant = touchkey->variant;
+	struct i2c_client *client = touchkey->client;
+	int error;
+	u8 data;
+
+	data = on ? variant->cmd_led_on : variant->cmd_led_off;
+
+	if (variant->no_reg)
+		error = i2c_smbus_write_byte(client, data);
+	else
+		error = i2c_smbus_write_byte_data(client, variant->base_reg,
+						  data);
+	if (error)
+		dev_err_ratelimited(&client->dev,
+				    "LED command %#x failed: %d\n", data, error);
+
+	return error;
+}
+
 static int tm2_touchkey_led_brightness_set(struct led_classdev *led_dev,
-					    enum led_brightness brightness)
+					   enum led_brightness brightness)
 {
 	struct tm2_touchkey_data *touchkey =
 		container_of(led_dev, struct tm2_touchkey_data, led_dev);
-	u32 volt;
-	u8 data;
+	bool on = brightness != LED_OFF;
+	int volt;
 
-	if (brightness == LED_OFF) {
-		volt = TM2_TOUCHKEY_LED_VOLTAGE_MIN;
-		data = touchkey->variant->cmd_led_off;
-	} else {
-		volt = TM2_TOUCHKEY_LED_VOLTAGE_MAX;
-		data = touchkey->variant->cmd_led_on;
+	guard(mutex)(&touchkey->led_lock);
+
+	touchkey->led_on = on;
+	if (!touchkey->variant->fixed_regulator) {
+		int error;
+
+		volt = on ? TM2_TOUCHKEY_LED_VOLTAGE_MAX :
+			    TM2_TOUCHKEY_LED_VOLTAGE_MIN;
+		error = regulator_set_voltage(touchkey->vdd, volt, volt);
+		if (error)
+			return error;
 	}
 
-	if (!touchkey->variant->fixed_regulator)
-		regulator_set_voltage(touchkey->vdd, volt, volt);
-
-	return touchkey->variant->no_reg ?
-		i2c_smbus_write_byte(touchkey->client, data) :
-		i2c_smbus_write_byte_data(touchkey->client,
-					  touchkey->variant->base_reg, data);
+	return tm2_touchkey_write_led(touchkey, on);
 }
 
 static int tm2_touchkey_power_enable(struct tm2_touchkey_data *touchkey)
 {
 	int error;
 
+	if (touchkey->powered)
+		return 0;
+
 	error = regulator_bulk_enable(ARRAY_SIZE(touchkey->regulators),
 				      touchkey->regulators);
 	if (error)
 		return error;
+
+	touchkey->powered = true;
 
 	/* waiting for device initialization, at least 150ms */
 	msleep(150);
@@ -125,9 +157,20 @@ static int tm2_touchkey_power_enable(struct tm2_touchkey_data *touchkey)
 static void tm2_touchkey_power_disable(void *data)
 {
 	struct tm2_touchkey_data *touchkey = data;
+	int error;
 
-	regulator_bulk_disable(ARRAY_SIZE(touchkey->regulators),
-			       touchkey->regulators);
+	if (!touchkey->powered)
+		return;
+
+	error = regulator_bulk_disable(ARRAY_SIZE(touchkey->regulators),
+				       touchkey->regulators);
+	if (error) {
+		dev_err(&touchkey->client->dev,
+			"failed to disable regulators: %d\n", error);
+		return;
+	}
+
+	touchkey->powered = false;
 }
 
 static irqreturn_t tm2_touchkey_irq_handler(int irq, void *devid)
@@ -145,7 +188,7 @@ static irqreturn_t tm2_touchkey_irq_handler(int irq, void *devid)
 	if (data < 0) {
 		dev_err(&touchkey->client->dev,
 			"failed to read i2c data: %d\n", data);
-		goto out;
+		return IRQ_HANDLED;
 	}
 
 	index = (data & TM2_TOUCHKEY_BIT_KEYCODE) - 1;
@@ -170,11 +213,12 @@ static irqreturn_t tm2_touchkey_irq_handler(int irq, void *devid)
 
 out:
 	if (touchkey->variant->fixed_regulator &&
-				data & TM2_TOUCHKEY_BIT_PRESS_EV) {
-		/* touch turns backlight on, so make sure we're in sync */
-		if (touchkey->led_dev.brightness == LED_OFF)
-			tm2_touchkey_led_brightness_set(&touchkey->led_dev,
-							LED_OFF);
+	    (data & TM2_TOUCHKEY_BIT_PRESS_EV)) {
+		guard(mutex)(&touchkey->led_lock);
+
+		/* A touch can turn the backlight on in hardware. */
+		if (!touchkey->led_on)
+			tm2_touchkey_write_led(touchkey, false);
 	}
 
 	return IRQ_HANDLED;
@@ -183,6 +227,7 @@ out:
 static int tm2_touchkey_probe(struct i2c_client *client)
 {
 	struct device_node *np = client->dev.of_node;
+	struct led_init_data led_init = {};
 	struct tm2_touchkey_data *touchkey;
 	int error;
 	int i;
@@ -266,32 +311,37 @@ static int tm2_touchkey_probe(struct i2c_client *client)
 		return error;
 	}
 
-	error = devm_request_threaded_irq(&client->dev, client->irq,
-					  NULL, tm2_touchkey_irq_handler,
-					  IRQF_ONESHOT,
-					  TM2_TOUCHKEY_DEV_NAME, touchkey);
-	if (error) {
-		dev_err(&client->dev,
-			"failed to request threaded irq: %d\n", error);
-		return error;
-	}
-
-	/* led device */
+	mutex_init(&touchkey->led_lock);
+	touchkey->led_on = true;
 	touchkey->led_dev.name = TM2_TOUCHKEY_DEV_NAME;
 	touchkey->led_dev.brightness = LED_ON;
 	touchkey->led_dev.max_brightness = LED_ON;
 	touchkey->led_dev.brightness_set_blocking =
 					tm2_touchkey_led_brightness_set;
 
-	error = devm_led_classdev_register(&client->dev, &touchkey->led_dev);
-	if (error) {
-		dev_err(&client->dev,
-			"failed to register touchkey led: %d\n", error);
-		return error;
+	if (touchkey->variant->fixed_regulator) {
+		error = tm2_touchkey_write_led(touchkey, true);
+		if (error)
+			dev_warn(&client->dev,
+				 "failed to initialize touchkey LED: %d\n",
+				 error);
 	}
 
-	if (touchkey->variant->fixed_regulator)
-		tm2_touchkey_led_brightness_set(&touchkey->led_dev, LED_ON);
+	if (device_property_present(&client->dev, "label"))
+		led_init.fwnode = dev_fwnode(&client->dev);
+	error = devm_led_classdev_register_ext(&client->dev, &touchkey->led_dev,
+					       led_init.fwnode ? &led_init : NULL);
+	if (error)
+		return dev_err_probe(&client->dev, error,
+				     "failed to register touchkey LED\n");
+
+	error = devm_request_threaded_irq(&client->dev, client->irq,
+					  NULL, tm2_touchkey_irq_handler,
+					  IRQF_ONESHOT,
+					  TM2_TOUCHKEY_DEV_NAME, touchkey);
+	if (error)
+		return dev_err_probe(&client->dev, error,
+				     "failed to request threaded IRQ\n");
 
 	return 0;
 }
@@ -301,7 +351,10 @@ static int tm2_touchkey_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tm2_touchkey_data *touchkey = i2c_get_clientdata(client);
 
-	disable_irq(client->irq);
+	if (!touchkey->irq_disabled) {
+		disable_irq(client->irq);
+		touchkey->irq_disabled = true;
+	}
 	tm2_touchkey_power_disable(touchkey);
 
 	return 0;
@@ -313,13 +366,18 @@ static int tm2_touchkey_resume(struct device *dev)
 	struct tm2_touchkey_data *touchkey = i2c_get_clientdata(client);
 	int ret;
 
-	enable_irq(client->irq);
-
 	ret = tm2_touchkey_power_enable(touchkey);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "failed to enable power: %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	if (touchkey->irq_disabled) {
+		enable_irq(client->irq);
+		touchkey->irq_disabled = false;
+	}
+
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(tm2_touchkey_pm_ops,

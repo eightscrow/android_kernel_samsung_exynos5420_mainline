@@ -31,6 +31,9 @@ properties:
   interrupts:
     maxItems: 1
 
+  label:
+    description: Name of the key backlight LED.
+
   vdd-supply:
     description: Optional regulator for LED voltage, 3.3V.
 
