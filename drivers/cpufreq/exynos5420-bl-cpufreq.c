@@ -86,9 +86,9 @@ static bool bl_retry;
 static unsigned long bl_last_switch;
 
 static bool enable = true;
-static unsigned int down_ms = 1000;
-static unsigned int up_ms = 300;
-static unsigned int min_residency_ms = 500;
+static unsigned int down_ms = 200;
+static unsigned int up_ms = 180;
+static unsigned int min_residency_ms = 300;
 static unsigned int boost_khz = 800000;
 static unsigned int boost_ms = 1000;
 static unsigned int boost_a15_khz = 1600000;	/* 0 = touch never moves to the A15s */
