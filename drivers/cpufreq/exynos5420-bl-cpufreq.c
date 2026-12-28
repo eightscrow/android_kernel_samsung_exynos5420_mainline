@@ -74,7 +74,7 @@
 
 struct bl_cluster {
 	const char *name;
-	struct device *dev;		/* cpu0 (A15) / cpu4 (A7): owns clock + supply */
+	struct device *dev;		/* cpu0 (A15) / exynos5420_kfc_device() (A7): owns clock + supply */
 	struct clk *clk;
 	int opp_token;
 	bool have_table;
@@ -527,8 +527,10 @@ static struct notifier_block bl_pm_nb = {
 
 static void bl_put_cluster(struct bl_cluster *c, const struct cpumask *cpus)
 {
-	if (c->have_table)
+	if (c->have_table && cpus)
 		dev_pm_opp_of_cpumask_remove_table(cpus);
+	else if (c->have_table)
+		dev_pm_opp_of_remove_table(c->dev);
 	if (c->opp_token > 0)
 		dev_pm_opp_put_regulators(c->opp_token);
 	if (!IS_ERR_OR_NULL(c->clk))
@@ -538,14 +540,15 @@ static void bl_put_cluster(struct bl_cluster *c, const struct cpumask *cpus)
 	c->clk = NULL;
 }
 
-static int bl_get_cluster(struct bl_cluster *c, unsigned int first_cpu,
+/* @cpus: the CPUs that share the table of @dev, NULL if it is no CPU */
+static int bl_get_cluster(struct bl_cluster *c, struct device *dev,
 			  const struct cpumask *cpus)
 {
 	const char *reg[] = { "cpu", NULL };
 	unsigned long hz = 0;
 	int ret;
 
-	c->dev = get_cpu_device(first_cpu);
+	c->dev = dev;
 	if (!c->dev)
 		return -ENODEV;
 	c->clk = clk_get(c->dev, NULL);
@@ -554,7 +557,8 @@ static int bl_get_cluster(struct bl_cluster *c, unsigned int first_cpu,
 	c->opp_token = dev_pm_opp_set_regulators(c->dev, reg);
 	if (c->opp_token < 0)
 		return c->opp_token;
-	ret = dev_pm_opp_of_cpumask_add_table(cpus);
+	ret = cpus ? dev_pm_opp_of_cpumask_add_table(cpus) :
+		     dev_pm_opp_of_add_table(c->dev);
 	if (ret)
 		return ret;
 	c->have_table = true;
@@ -575,7 +579,7 @@ static int bl_get_cluster(struct bl_cluster *c, unsigned int first_cpu,
 	return c->nr ? 0 : -ENODEV;
 }
 
-static struct cpumask bl_cpus[2];
+static struct cpumask bl_a15_cpus;
 
 static int bl_probe(struct platform_device *pdev)
 {
@@ -593,13 +597,11 @@ static int bl_probe(struct platform_device *pdev)
 	if (exynos5420_cluster_current() != EXYNOS5420_CLUSTER_A15)
 		return -EBUSY;
 
-	for (i = 0; i < 4; i++) {
-		cpumask_set_cpu(i, &bl_cpus[0]);
-		cpumask_set_cpu(i + 4, &bl_cpus[1]);
-	}
-	ret = bl_get_cluster(a15, 0, &bl_cpus[0]);
+	for (i = 0; i < 4; i++)
+		cpumask_set_cpu(i, &bl_a15_cpus);
+	ret = bl_get_cluster(a15, get_cpu_device(0), &bl_a15_cpus);
 	if (!ret)
-		ret = bl_get_cluster(kfc, 4, &bl_cpus[1]);
+		ret = bl_get_cluster(kfc, exynos5420_kfc_device(), NULL);
 	if (ret) {
 		dev_err_probe(&pdev->dev, ret, "OPP setup failed\n");
 		goto put;
@@ -670,8 +672,8 @@ static int bl_probe(struct platform_device *pdev)
 put:
 	kfree(bl_table);
 	bl_table = NULL;
-	bl_put_cluster(kfc, &bl_cpus[1]);
-	bl_put_cluster(a15, &bl_cpus[0]);
+	bl_put_cluster(kfc, NULL);
+	bl_put_cluster(a15, &bl_a15_cpus);
 	return ret;
 }
 static void bl_remove(struct platform_device *pdev)
@@ -693,8 +695,8 @@ static void bl_remove(struct platform_device *pdev)
 	cpufreq_unregister_driver(&bl_driver);
 	unregister_pm_notifier(&bl_pm_nb);
 	kfree(bl_table);
-	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_KFC], &bl_cpus[1]);
-	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_A15], &bl_cpus[0]);
+	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_KFC], NULL);
+	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_A15], &bl_a15_cpus);
 	bl_table = NULL;
 }
 
