@@ -55,7 +55,10 @@ static int reboot_mode_notify(struct notifier_block *this,
 	unsigned int magic;
 
 	reboot = container_of(this, struct reboot_mode_driver, reboot_notifier);
+	/* a restart without a name, or with one unknown here, is a normal one */
 	magic = get_reboot_mode_magic(reboot, cmd);
+	if (!magic && mode == SYS_RESTART)
+		magic = get_reboot_mode_magic(reboot, "restart");
 	if (magic)
 		reboot->write(reboot, magic);
 

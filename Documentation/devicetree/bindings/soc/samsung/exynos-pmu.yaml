@@ -117,6 +117,13 @@ properties:
     description:
       Reboot mode to alter bootloader behavior for the next boot
 
+  reboot-mode-lpm:
+    $ref: /schemas/power/reset/syscon-reboot-mode.yaml
+    type: object
+    description:
+      Second reboot mode register, for bootloaders that read the
+      low-power charging choice for the next boot from its own register
+
   syscon-poweroff:
     $ref: /schemas/power/reset/syscon-poweroff.yaml#
     type: object
