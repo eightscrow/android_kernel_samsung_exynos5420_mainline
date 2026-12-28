@@ -762,12 +762,11 @@
 };
 
 /*
- * The A7 (KFC) cores come out of the bootloader with an uninitialised
- * CNTVOFF (virtual counter ~380 years off the A15s', CNTFRQ 0), and the
- * kernel runs in non-secure SVC so it can't fix it.  Anything on the arch
- * timer (sched_clock, delay loop, per-cpu tick) breaks as soon as it runs on
- * the A7 cluster.  Use the SoC-wide MCT for all of it, like the vendor kernel.
+ * The firmware leaves CNTVOFF and CNTFRQ of the A7 cores unset, so the
+ * virtual counter jumps there. The sleep code runs on an A7 core while
+ * timekeeping and sched_clock are suspended. A board that uses the A7 cores
+ * for more needs the physical counter. The counter stops in sleep.
  */
 &timer {
-	status = "disabled";
+	arm,no-tick-in-suspend;
 };
