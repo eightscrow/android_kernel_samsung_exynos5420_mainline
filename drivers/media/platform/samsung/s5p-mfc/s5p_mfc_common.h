@@ -785,6 +785,13 @@ static inline struct s5p_mfc_ctx *file_to_ctx(struct file *filp)
 	return container_of(file_to_v4l2_fh(filp), struct s5p_mfc_ctx, fh);
 }
 
+static inline dma_addr_t s5p_mfc_enc_src_addr(struct vb2_buffer *vb,
+					      unsigned int plane)
+{
+	return vb2_dma_contig_plane_dma_addr(vb, plane) +
+	       vb->planes[plane].data_offset;
+}
+
 #define ctrl_to_ctx(__ctrl) \
 	container_of((__ctrl)->handler, struct s5p_mfc_ctx, ctrl_handler)
 
