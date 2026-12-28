@@ -16,7 +16,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/usb.h>
+#include <linux/usb/ehci-exynos.h>
 #include <linux/usb/hcd.h>
 
 #include "ehci.h"
@@ -41,6 +43,8 @@ struct exynos_ehci_hcd {
 	struct device_node *of_node;
 	struct phy *phy[PHY_NUMBER];
 	bool legacy_phy;
+	int irq;
+	bool power_on;
 };
 
 #define to_exynos_ehci(hcd) (struct exynos_ehci_hcd *)(hcd_to_ehci(hcd)->priv)
@@ -205,6 +209,8 @@ static int exynos_ehci_probe(struct platform_device *pdev)
 		goto fail_add_hcd;
 	}
 	device_wakeup_enable(hcd->self.controller);
+	exynos_ehci->irq = irq;
+	exynos_ehci->power_on = true;
 
 	platform_set_drvdata(pdev, hcd);
 
@@ -225,11 +231,21 @@ static void exynos_ehci_remove(struct platform_device *pdev)
 
 	pdev->dev.of_node = exynos_ehci->of_node;
 
-	usb_remove_hcd(hcd);
-
-	exynos_ehci_phy_disable(&pdev->dev);
+	if (exynos_ehci->power_on) {
+		usb_remove_hcd(hcd);
+		exynos_ehci_phy_disable(&pdev->dev);
+	}
 
 	usb_put_hcd(hcd);
+}
+
+static void exynos_ehci_shutdown(struct platform_device *pdev)
+{
+	struct usb_hcd *hcd = platform_get_drvdata(pdev);
+	struct exynos_ehci_hcd *exynos_ehci = to_exynos_ehci(hcd);
+
+	if (exynos_ehci->power_on)
+		usb_hcd_platform_shutdown(pdev);
 }
 
 static int exynos_ehci_suspend(struct device *dev)
@@ -239,6 +255,9 @@ static int exynos_ehci_suspend(struct device *dev)
 
 	bool do_wakeup = device_may_wakeup(dev);
 	int rc;
+
+	if (!exynos_ehci->power_on)
+		return 0;
 
 	rc = ehci_suspend(hcd, do_wakeup);
 	if (rc)
@@ -256,6 +275,9 @@ static int exynos_ehci_resume(struct device *dev)
 	struct usb_hcd *hcd = dev_get_drvdata(dev);
 	struct exynos_ehci_hcd *exynos_ehci = to_exynos_ehci(hcd);
 	int ret;
+
+	if (!exynos_ehci->power_on)
+		return 0;
 
 	ret = clk_prepare_enable(exynos_ehci->clk);
 	if (ret)
@@ -289,13 +311,60 @@ MODULE_DEVICE_TABLE(of, exynos_ehci_match);
 static struct platform_driver exynos_ehci_driver = {
 	.probe		= exynos_ehci_probe,
 	.remove		= exynos_ehci_remove,
-	.shutdown	= usb_hcd_platform_shutdown,
+	.shutdown	= exynos_ehci_shutdown,
 	.driver = {
 		.name	= "exynos-ehci",
 		.pm	= pm_ptr(&exynos_ehci_pm_ops),
 		.of_match_table = of_match_ptr(exynos_ehci_match),
 	}
 };
+
+/**
+ * exynos_ehci_power - switch the controller and its PHYs off or on
+ * @dev: the controller
+ * @on: the new state; a controller that is on already starts again
+ *
+ * Does what a write to ehci_power does in the vendor's ehci-s5p driver.
+ */
+int exynos_ehci_power(struct device *dev, bool on)
+{
+	struct exynos_ehci_hcd *exynos_ehci;
+	struct usb_hcd *hcd;
+	int ret;
+
+	guard(device)(dev);
+	if (dev->driver != &exynos_ehci_driver.driver)
+		return -ENODEV;
+
+	hcd = dev_get_drvdata(dev);
+	exynos_ehci = to_exynos_ehci(hcd);
+
+	if (exynos_ehci->power_on) {
+		pm_runtime_forbid(&hcd->self.root_hub->dev);
+		usb_remove_hcd(hcd);
+		exynos_ehci_phy_disable(dev);
+		exynos_ehci->power_on = false;
+	}
+	if (!on)
+		return 0;
+
+	ret = exynos_ehci_phy_enable(dev);
+	if (ret)
+		return ret;
+
+	writel(EHCI_INSNREG00_ENABLE_DMA_BURST, EHCI_INSNREG00(hcd->regs));
+	clear_bit(HCD_FLAG_DEAD, &hcd->flags);
+	ret = usb_add_hcd(hcd, exynos_ehci->irq, IRQF_SHARED);
+	if (ret) {
+		exynos_ehci_phy_disable(dev);
+		return ret;
+	}
+
+	exynos_ehci->power_on = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(exynos_ehci_power);
+
 static const struct ehci_driver_overrides exynos_overrides __initconst = {
 	.extra_priv_size = sizeof(struct exynos_ehci_hcd),
 };
