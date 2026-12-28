@@ -8,10 +8,14 @@
 #include <linux/rmi.h>
 #include <linux/of.h>
 #include <linux/delay.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include "rmi_driver.h"
 
 #define BUFFER_SIZE_INCREMENT 32
+
+/* How long a touch that ended system sleep keeps the system awake */
+#define RMI_I2C_WAKEUP_MS 1000
 
 /**
  * struct rmi_i2c_xport - stores information for i2c communication
@@ -27,6 +31,8 @@
  *
  * @supplies: Array of voltage regulators
  * @startup_delay: Milliseconds to pause after powering up the regulators
+ * @on_in_suspend: The sensor runs during this system sleep to wake it
+ * @wake_armed: The interrupt still is a wakeup source of that sleep
  */
 struct rmi_i2c_xport {
 	struct rmi_transport_dev xport;
@@ -40,6 +46,8 @@ struct rmi_i2c_xport {
 
 	struct regulator_bulk_data supplies[2];
 	u32 startup_delay;
+	bool on_in_suspend;
+	bool wake_armed;
 };
 
 #define RMI_PAGE_SELECT_REGISTER 0xff
@@ -293,6 +301,15 @@ static int rmi_i2c_suspend(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
+	/* A sleeping sensor reports no touch, so leave this one running */
+	rmi_i2c->on_in_suspend = device_may_wakeup(dev) &&
+				 dev_get_drvdata(&rmi_i2c->xport.rmi_dev->dev);
+	if (rmi_i2c->on_in_suspend) {
+		rmi_disable_irq(rmi_i2c->xport.rmi_dev, true);
+		rmi_i2c->wake_armed = true;
+		return 0;
+	}
+
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
@@ -303,11 +320,34 @@ static int rmi_i2c_suspend(struct device *dev)
 	return ret;
 }
 
+/*
+ * Take touches again as soon as the bus runs, before the other devices resume:
+ * the second tap of a double tap follows the one that ended sleep closely.
+ */
+static int rmi_i2c_resume_early(struct device *dev)
+{
+	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(to_i2c_client(dev));
+
+	if (!rmi_i2c->wake_armed)
+		return 0;
+
+	rmi_i2c->wake_armed = false;
+	if (rmi_attention_pending(rmi_i2c->xport.rmi_dev))
+		pm_wakeup_event(dev, RMI_I2C_WAKEUP_MS);
+	rmi_enable_irq(rmi_i2c->xport.rmi_dev, true);
+
+	return 0;
+}
+
 static int rmi_i2c_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
+
+	/* A sleep that was given up halfway skips the early phase */
+	if (rmi_i2c->on_in_suspend)
+		return rmi_i2c_resume_early(dev);
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
 				    rmi_i2c->supplies);
@@ -361,6 +401,7 @@ static int rmi_i2c_runtime_resume(struct device *dev)
 
 static const struct dev_pm_ops rmi_i2c_pm = {
 	SYSTEM_SLEEP_PM_OPS(rmi_i2c_suspend, rmi_i2c_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, rmi_i2c_resume_early)
 	RUNTIME_PM_OPS(rmi_i2c_runtime_suspend, rmi_i2c_runtime_resume, NULL)
 };
 

@@ -908,6 +908,7 @@ void rmi_enable_irq(struct rmi_device *rmi_dev, bool clear_wake)
 out:
 	mutex_unlock(&data->enabled_mutex);
 }
+EXPORT_SYMBOL_GPL(rmi_enable_irq);
 
 void rmi_disable_irq(struct rmi_device *rmi_dev, bool enable_wake)
 {
@@ -942,6 +943,31 @@ void rmi_disable_irq(struct rmi_device *rmi_dev, bool enable_wake)
 out:
 	mutex_unlock(&data->enabled_mutex);
 }
+EXPORT_SYMBOL_GPL(rmi_disable_irq);
+
+/*
+ * Tell whether the sensor asks for attention. This clears the request; the
+ * sensor repeats it while a finger is on it and when the finger leaves.
+ */
+bool rmi_attention_pending(struct rmi_device *rmi_dev)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	bool pending;
+
+	if (!data)
+		return false;
+
+	mutex_lock(&data->enabled_mutex);
+	pending = !rmi_read_block(rmi_dev,
+				  data->f01_container->fd.data_base_addr + 1,
+				  data->irq_status, data->num_of_irq_regs) &&
+		  bitmap_intersects(data->irq_status, data->current_irq_mask,
+				    data->irq_count);
+	mutex_unlock(&data->enabled_mutex);
+
+	return pending;
+}
+EXPORT_SYMBOL_GPL(rmi_attention_pending);
 
 int rmi_driver_suspend(struct rmi_device *rmi_dev, bool enable_wake)
 {
