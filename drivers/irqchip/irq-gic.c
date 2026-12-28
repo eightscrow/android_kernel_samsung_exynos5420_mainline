@@ -86,7 +86,8 @@ struct gic_chip_data {
 	unsigned int gic_irqs;
 };
 
-#ifdef CONFIG_BL_SWITCHER
+#if defined(CONFIG_BL_SWITCHER) || \
+	(defined(CONFIG_ARM) && defined(CONFIG_ARCH_EXYNOS) && defined(CONFIG_PM_SLEEP))
 
 static DEFINE_RAW_SPINLOCK(cpu_map_lock);
 
@@ -910,7 +911,8 @@ static const struct irq_chip gic_chip_mode1 = {
 				  IRQCHIP_MASK_ON_SUSPEND,
 };
 
-#ifdef CONFIG_BL_SWITCHER
+#if defined(CONFIG_BL_SWITCHER) || \
+	(defined(CONFIG_ARM) && defined(CONFIG_ARCH_EXYNOS) && defined(CONFIG_PM_SLEEP))
 /*
  * gic_send_sgi - send a SGI directly to given CPU interface number
  *
