@@ -23,6 +23,8 @@
 #include <video/of_videomode.h>
 #include <video/samsung_fimd.h>
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -93,6 +95,15 @@
 /* FIMD has totally five hardware windows. */
 #define WINDOWS_NR	5
 
+/*
+ * Above 2.5 full lines at once the window FIFOs of a 2560x1600 screen can run
+ * empty during transitions and break the picture.
+ */
+static unsigned int max_line_load = 250;
+module_param(max_line_load, uint, 0444);
+MODULE_PARM_DESC(max_line_load,
+		 "Most pixels all windows may read on one line, in percent of the screen width (0: no limit)");
+
 /* Output port of the RGB interface, as in exynos_drm_dpi.c */
 #define FIMD_PORT_RGB	3
 
@@ -118,6 +129,9 @@ struct fimd_driver_data {
 	unsigned int has_trigger_per_te:1;
 	unsigned int has_bgr_support:1;
 	unsigned int has_two_masters:1;
+	unsigned int only_32bpp:1;
+	unsigned int min_line_size;	/* bytes a window has to read per line */
+	unsigned int short_line_size;	/* shorter lines have to start aligned */
 };
 
 static struct fimd_driver_data s3c64xx_fimd_driver_data = {
@@ -175,9 +189,13 @@ static struct fimd_driver_data exynos5420_fimd_driver_data = {
 	.has_dp_clk = 1,
 	.has_bgr_support = 1,
 	.has_two_masters = 1,
+	.only_32bpp = 1,
+	.min_line_size = 128,
+	.short_line_size = 256,
 };
 
 struct fimd_context {
+	bool				no_cursor;
 	struct device			*dev;
 	struct drm_device		*drm_dev;
 	void				*dma_priv;
@@ -266,6 +284,17 @@ static const uint32_t fimd_extended_formats[] = {
 	DRM_FORMAT_XBGR1555,
 	DRM_FORMAT_RGB565,
 	DRM_FORMAT_BGR565,
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_ABGR8888,
+};
+
+/*
+ * Exynos5420 stops in the middle of a frame when a window reads 16 bits per
+ * pixel, also when it is aligned and as wide as the screen. No frame follows.
+ */
+static const uint32_t fimd_32bpp_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_ARGB8888,
@@ -444,6 +473,92 @@ static int fimd_clear_channels(struct exynos_drm_crtc *crtc)
 }
 
 
+/*
+ * The controller stops in the middle of a frame when a window is too narrow,
+ * or when it is narrow and its lines do not start at a multiple of 16 bytes.
+ */
+static int fimd_check_line_size(struct fimd_context *ctx,
+				struct drm_crtc_state *state)
+{
+	const struct drm_plane_state *plane_state;
+	struct drm_plane *plane;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
+		const struct exynos_drm_plane_state *exynos_state =
+			container_of_const(plane_state,
+					   struct exynos_drm_plane_state, base);
+		const struct drm_framebuffer *fb = plane_state->fb;
+		unsigned int line_size, start;
+
+		if (!fb)
+			continue;
+
+		line_size = exynos_state->crtc.w * fb->format->cpp[0];
+		start = fb->offsets[0] + exynos_state->src.y * fb->pitches[0] +
+			exynos_state->src.x * fb->format->cpp[0];
+
+		if (line_size < ctx->driver_data->min_line_size ||
+		    (line_size < ctx->driver_data->short_line_size &&
+		     !IS_ALIGNED(start, 16))) {
+			DRM_DEV_DEBUG_KMS(ctx->dev, "plane %u is too narrow\n",
+					  plane->index);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
+static const struct exynos_drm_rect *
+fimd_plane_rect(const struct drm_plane_state *state)
+{
+	return &container_of_const(state, struct exynos_drm_plane_state,
+				   base)->crtc;
+}
+
+/*
+ * Every window reads its own line from memory, also where another one covers
+ * it. The sum can only be highest on the first line of a window.
+ */
+static int fimd_check_line_load(struct fimd_context *ctx,
+				struct drm_crtc_state *state)
+{
+	const struct drm_plane_state *top_state, *plane_state;
+	unsigned int limit = max_line_load;
+	struct drm_plane *top, *plane;
+
+	if (!limit || !ctx->driver_data->has_two_masters)
+		return 0;
+
+	drm_atomic_crtc_state_for_each_plane_state(top, top_state, state) {
+		unsigned int line, load = 0;
+
+		if (!top_state->fb)
+			continue;
+
+		line = fimd_plane_rect(top_state)->y;
+
+		drm_atomic_crtc_state_for_each_plane_state(plane, plane_state,
+							   state) {
+			const struct exynos_drm_rect *crtc =
+				fimd_plane_rect(plane_state);
+
+			if (plane_state->fb && line >= crtc->y &&
+			    line < crtc->y + crtc->h)
+				load += crtc->w;
+		}
+
+		if (load * 100 > state->adjusted_mode.hdisplay * limit) {
+			DRM_DEV_DEBUG_KMS(ctx->dev,
+					  "windows read %u pixels on line %u\n",
+					  load, line);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
 static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
@@ -451,6 +566,15 @@ static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
 	struct fimd_context *ctx = crtc->ctx;
 	unsigned long ideal_clk, lcd_rate;
 	u32 clkdiv;
+	int ret;
+
+	ret = fimd_check_line_size(ctx, state);
+	if (ret)
+		return ret;
+
+	ret = fimd_check_line_load(ctx, state);
+	if (ret)
+		return ret;
 
 	if (mode->clock == 0) {
 		DRM_DEV_ERROR(ctx->dev, "Mode has zero clock value.\n");
@@ -820,9 +944,13 @@ static void fimd_win_set_pixfmt(struct fimd_context *ctx, unsigned int win,
 	 * plane size is not recommended as plane size varies a lot towards the
 	 * end of the screen and rapid movement causes unstable DMA, but it is
 	 * still better to change dma-burst than displaying garbage.
+	 *
+	 * The length is not shadowed. Where a minimum line size is known, no
+	 * window is that small and the length must not change within a frame.
 	 */
 
-	if (width < MIN_FB_WIDTH_FOR_16WORD_BURST) {
+	if (!ctx->driver_data->min_line_size &&
+	    width < MIN_FB_WIDTH_FOR_16WORD_BURST) {
 		val &= ~WINCONx_BURSTLEN_MASK;
 		val |= WINCONx_BURSTLEN_4WORD;
 	}
@@ -1416,7 +1544,10 @@ static int fimd_bind(struct device *dev, struct device *master, void *data)
 	ctx->drm_dev = drm_dev;
 
 	for (i = 0; i < WINDOWS_NR; i++) {
-		if (ctx->driver_data->has_bgr_support) {
+		if (ctx->driver_data->only_32bpp) {
+			ctx->configs[i].pixel_formats = fimd_32bpp_formats;
+			ctx->configs[i].num_pixel_formats = ARRAY_SIZE(fimd_32bpp_formats);
+		} else if (ctx->driver_data->has_bgr_support) {
 			ctx->configs[i].pixel_formats = fimd_extended_formats;
 			ctx->configs[i].num_pixel_formats = ARRAY_SIZE(fimd_extended_formats);
 		} else {
@@ -1426,6 +1557,8 @@ static int fimd_bind(struct device *dev, struct device *master, void *data)
 
 		ctx->configs[i].zpos = i;
 		ctx->configs[i].type = fimd_win_types[i];
+		if (ctx->no_cursor && fimd_win_types[i] == DRM_PLANE_TYPE_CURSOR)
+			ctx->configs[i].type = DRM_PLANE_TYPE_OVERLAY;
 		ctx->configs[i].capabilities = capabilities[i];
 		ret = exynos_plane_init(drm_dev, &ctx->planes[i], i,
 					&ctx->configs[i]);
@@ -1494,6 +1627,9 @@ static int fimd_probe(struct platform_device *pdev)
 	ctx->suspended = true;
 	ctx->driver_data = of_device_get_match_data(dev);
 
+	/* a compositor uses window 4 for any layer when it is an overlay */
+	ctx->no_cursor = of_property_read_bool(dev->of_node,
+					       "samsung,no-cursor-window");
 
 	if (of_property_read_bool(dev->of_node, "samsung,invert-vden"))
 		ctx->vidcon1 |= VIDCON1_INV_VDEN;
