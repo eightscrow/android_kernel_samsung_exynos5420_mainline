@@ -76,8 +76,8 @@ static int panfrost_perfcnt_enable_locked(struct panfrost_device *pfdev,
 	struct panfrost_perfcnt *perfcnt = pfdev->perfcnt;
 	struct iosys_map map;
 	struct drm_gem_shmem_object *bo;
-	u32 cfg, as;
-	int ret;
+	u32 cfg;
+	int as, ret;
 
 	if (user == perfcnt->user)
 		return 0;
@@ -133,6 +133,11 @@ static int panfrost_perfcnt_enable_locked(struct panfrost_device *pfdev,
 	perfcnt->user = user;
 
 	as = panfrost_mmu_as_get(pfdev, perfcnt->mapping->mmu);
+	if (as < 0) {
+		ret = as;
+		perfcnt->user = NULL;
+		goto err_vunmap;
+	}
 	cfg = GPU_PERFCNT_CFG_AS(as) |
 	      GPU_PERFCNT_CFG_MODE(GPU_PERFCNT_CFG_MODE_MANUAL);
 

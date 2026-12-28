@@ -195,6 +195,18 @@ panfrost_enqueue_job(struct panfrost_device *pfdev, int slot,
 	return 1;
 }
 
+static void panfrost_job_fail_submit(struct panfrost_job *job, int err)
+{
+	struct panfrost_device *pfdev = job->pfdev;
+
+	job->jc = 0;
+	spin_lock(&pfdev->js->job_lock);
+	dma_fence_set_error(job->done_fence, err);
+	dma_fence_signal_locked(job->done_fence);
+	spin_unlock(&pfdev->js->job_lock);
+	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
+}
+
 static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 {
 	struct panfrost_device *pfdev = job->pfdev;
@@ -205,15 +217,23 @@ static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
 
-	ret = pm_runtime_get_sync(pfdev->dev);
-	if (ret < 0)
-		return;
-
-	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
+	ret = pm_runtime_resume_and_get(pfdev->dev);
+	if (ret < 0) {
+		panfrost_job_fail_submit(job, ret);
 		return;
 	}
 
-	cfg = panfrost_mmu_as_get(pfdev, job->mmu);
+	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
+		ret = -EBUSY;
+		goto err_put_pm;
+	}
+
+	ret = panfrost_mmu_as_get(pfdev, job->mmu);
+	if (ret < 0) {
+		dev_err(pfdev->dev, "failed to enable AS for job: %d\n", ret);
+		goto err_put_pm;
+	}
+	cfg = ret;
 
 	job_write(pfdev, JS_HEAD_NEXT_LO(js), lower_32_bits(jc_head));
 	job_write(pfdev, JS_HEAD_NEXT_HI(js), upper_32_bits(jc_head));
@@ -261,6 +281,11 @@ static void panfrost_job_hw_submit(struct panfrost_job *job, int js)
 			job, js, subslot, jc_head, cfg & 0xf);
 	}
 	spin_unlock(&pfdev->js->job_lock);
+	return;
+
+err_put_pm:
+	panfrost_job_fail_submit(job, ret);
+	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
 static int panfrost_acquire_object_fences(struct drm_gem_object **bos,

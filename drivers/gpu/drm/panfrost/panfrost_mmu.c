@@ -99,15 +99,15 @@ static int write_cmd(struct panfrost_device *pfdev, u32 as_nr, u32 cmd)
 	return status;
 }
 
-static void lock_region(struct panfrost_device *pfdev, u32 as_nr,
-			u64 region_start, u64 size)
+static int lock_region(struct panfrost_device *pfdev, u32 as_nr,
+		       u64 region_start, u64 size)
 {
 	u8 region_width;
 	u64 region;
 	u64 region_end = region_start + size;
 
 	if (!size)
-		return;
+		return 0;
 
 	/*
 	 * The locked region is a naturally aligned power of 2 block encoded as
@@ -131,21 +131,28 @@ static void lock_region(struct panfrost_device *pfdev, u32 as_nr,
 	/* Lock the region that needs to be updated */
 	mmu_write(pfdev, AS_LOCKADDR_LO(as_nr), lower_32_bits(region));
 	mmu_write(pfdev, AS_LOCKADDR_HI(as_nr), upper_32_bits(region));
-	write_cmd(pfdev, as_nr, AS_COMMAND_LOCK);
+	return write_cmd(pfdev, as_nr, AS_COMMAND_LOCK);
 }
 
 
 static int mmu_hw_do_operation_locked(struct panfrost_device *pfdev, int as_nr,
 				      u64 iova, u64 size, u32 op)
 {
+	int ret;
+
 	if (as_nr < 0)
 		return 0;
 
-	if (op != AS_COMMAND_UNLOCK)
-		lock_region(pfdev, as_nr, iova, size);
+	if (op != AS_COMMAND_UNLOCK) {
+		ret = lock_region(pfdev, as_nr, iova, size);
+		if (ret)
+			return ret;
+	}
 
 	/* Run the MMU operation */
-	write_cmd(pfdev, as_nr, op);
+	ret = write_cmd(pfdev, as_nr, op);
+	if (ret)
+		return ret;
 
 	/* Wait for the flush to complete */
 	return wait_ready(pfdev, as_nr);
@@ -163,14 +170,18 @@ static int mmu_hw_do_operation(struct panfrost_device *pfdev,
 	return ret;
 }
 
-static void panfrost_mmu_enable(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
+static int panfrost_mmu_enable(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 {
 	int as_nr = mmu->as;
 	u64 transtab = mmu->cfg.transtab;
 	u64 memattr = mmu->cfg.memattr;
 	u64 transcfg = mmu->cfg.transcfg;
+	int ret;
 
-	mmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+	ret = mmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL,
+					 AS_COMMAND_FLUSH_MEM);
+	if (ret)
+		return ret;
 
 	mmu_write(pfdev, AS_TRANSTAB_LO(as_nr), lower_32_bits(transtab));
 	mmu_write(pfdev, AS_TRANSTAB_HI(as_nr), upper_32_bits(transtab));
@@ -184,12 +195,19 @@ static void panfrost_mmu_enable(struct panfrost_device *pfdev, struct panfrost_m
 	mmu_write(pfdev, AS_TRANSCFG_LO(as_nr), lower_32_bits(transcfg));
 	mmu_write(pfdev, AS_TRANSCFG_HI(as_nr), upper_32_bits(transcfg));
 
-	write_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+	ret = write_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+	if (ret)
+		return ret;
+
+	return wait_ready(pfdev, as_nr);
 }
 
-static void panfrost_mmu_disable(struct panfrost_device *pfdev, u32 as_nr)
+static int panfrost_mmu_disable(struct panfrost_device *pfdev, u32 as_nr)
 {
-	mmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+	int flush_ret, cmd_ret;
+
+	flush_ret = mmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL,
+					       AS_COMMAND_FLUSH_MEM);
 
 	mmu_write(pfdev, AS_TRANSTAB_LO(as_nr), 0);
 	mmu_write(pfdev, AS_TRANSTAB_HI(as_nr), 0);
@@ -200,7 +218,11 @@ static void panfrost_mmu_disable(struct panfrost_device *pfdev, u32 as_nr)
 	mmu_write(pfdev, AS_TRANSCFG_LO(as_nr), AS_TRANSCFG_ADRMODE_UNMAPPED);
 	mmu_write(pfdev, AS_TRANSCFG_HI(as_nr), 0);
 
-	write_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+	cmd_ret = write_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+	if (!cmd_ret)
+		cmd_ret = wait_ready(pfdev, as_nr);
+
+	return flush_ret ?: cmd_ret;
 }
 
 static int mmu_cfg_init_mali_lpae(struct panfrost_mmu *mmu)
@@ -258,16 +280,16 @@ static int panfrost_mmu_cfg_init(struct panfrost_mmu *mmu,
 	}
 }
 
-u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
+int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 {
-	int as;
+	int as, ret;
+	u32 mask;
 
 	spin_lock(&pfdev->as_lock);
 
 	as = mmu->as;
 	if (as >= 0) {
 		int en = atomic_inc_return(&mmu->as_count);
-		u32 mask = BIT(as) | BIT(16 + as);
 
 		/*
 		 * AS can be retained by active jobs or a perfcnt context,
@@ -277,15 +299,25 @@ u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 
+		mask = BIT(as) | BIT(16 + as);
 		if (pfdev->as_faulty_mask & mask) {
 			/* Unhandled pagefault on this AS, the MMU was
 			 * disabled. We need to re-enable the MMU after
-			 * clearing+unmasking the AS interrupts.
+			 * clearing pending faults, then unmask interrupts
+			 * only once the AS is enabled again.
 			 */
 			mmu_write(pfdev, MMU_INT_CLEAR, mask);
-			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
-			pfdev->as_faulty_mask &= ~mask;
-			panfrost_mmu_enable(pfdev, mmu);
+			ret = panfrost_mmu_enable(pfdev, mmu);
+			if (ret) {
+				mmu_write(pfdev, MMU_INT_MASK,
+					  ~pfdev->as_faulty_mask);
+				atomic_dec(&mmu->as_count);
+				as = ret;
+			} else {
+				pfdev->as_faulty_mask &= ~mask;
+				mmu_write(pfdev, MMU_INT_MASK,
+					  ~pfdev->as_faulty_mask);
+			}
 		}
 
 		goto out;
@@ -317,7 +349,23 @@ u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 
 	dev_dbg(pfdev->dev, "Assigned AS%d to mmu %p, alloc_mask=%lx", as, mmu, pfdev->as_alloc_mask);
 
-	panfrost_mmu_enable(pfdev, mmu);
+	mask = BIT(as) | BIT(16 + as);
+	if (pfdev->as_faulty_mask & mask)
+		mmu_write(pfdev, MMU_INT_CLEAR, mask);
+
+	ret = panfrost_mmu_enable(pfdev, mmu);
+	if (ret) {
+		pfdev->as_faulty_mask |= mask;
+		mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+		clear_bit(as, &pfdev->as_alloc_mask);
+		list_del_init(&mmu->list);
+		atomic_set(&mmu->as_count, 0);
+		mmu->as = -1;
+		as = ret;
+	} else if (pfdev->as_faulty_mask & mask) {
+		pfdev->as_faulty_mask &= ~mask;
+		mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+	}
 
 out:
 	spin_unlock(&pfdev->as_lock);
@@ -379,20 +427,25 @@ static size_t get_pgsize(u64 addr, size_t size, size_t *count)
 	return SZ_2M;
 }
 
-static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
-				     struct panfrost_mmu *mmu,
-				     u64 iova, u64 size)
+static int panfrost_mmu_flush_range(struct panfrost_device *pfdev,
+				    struct panfrost_mmu *mmu,
+				    u64 iova, u64 size)
 {
+	int ret = 0;
+
 	if (mmu->as < 0)
-		return;
+		return 0;
 
 	pm_runtime_get_noresume(pfdev->dev);
 
 	/* Flush the PTs only if we're already awake */
 	if (pm_runtime_active(pfdev->dev))
-		mmu_hw_do_operation(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
+		ret = mmu_hw_do_operation(pfdev, mmu, iova, size,
+					  AS_COMMAND_FLUSH_PT);
 
 	pm_runtime_put_autosuspend(pfdev->dev);
+
+	return ret;
 }
 
 static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
@@ -412,20 +465,36 @@ static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
 		while (len) {
 			size_t pgcount, mapped = 0;
 			size_t pgsize = get_pgsize(iova | paddr, len, &pgcount);
+			int ret;
 
-			ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
-				       GFP_KERNEL, &mapped);
-			/* Don't get stuck if things have gone wrong */
-			mapped = max(mapped, pgsize);
+			ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount,
+					     prot, GFP_KERNEL, &mapped);
 			iova += mapped;
 			paddr += mapped;
 			len -= mapped;
+			if (ret || !mapped) {
+				if (iova > start_iova) {
+					size_t ulen = iova - start_iova;
+					u64 uiova = start_iova;
+
+					while (ulen) {
+						size_t upgcount;
+						size_t upgsize = get_pgsize(uiova, ulen, &upgcount);
+
+						ops->unmap_pages(ops, uiova, upgsize, upgcount, NULL);
+						uiova += upgsize * upgcount;
+						ulen -= upgsize * upgcount;
+					}
+					panfrost_mmu_flush_range(pfdev, mmu, start_iova,
+								 iova - start_iova);
+				}
+				return ret ? ret : -ENOMEM;
+			}
 		}
 	}
 
-	panfrost_mmu_flush_range(pfdev, mmu, start_iova, iova - start_iova);
-
-	return 0;
+	return panfrost_mmu_flush_range(pfdev, mmu, start_iova,
+					iova - start_iova);
 }
 
 int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
@@ -436,6 +505,7 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
 	struct sg_table *sgt;
 	int prot = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;
+	int ret;
 
 	if (WARN_ON(mapping->active))
 		return 0;
@@ -447,11 +517,12 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	if (WARN_ON(IS_ERR(sgt)))
 		return PTR_ERR(sgt);
 
-	mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
-		   prot, sgt);
-	mapping->active = true;
+	ret = mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+			 prot, sgt);
+	if (!ret)
+		mapping->active = true;
 
-	return 0;
+	return ret;
 }
 
 void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
@@ -463,6 +534,7 @@ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
 	u64 iova = mapping->mmnode.start << PAGE_SHIFT;
 	size_t len = mapping->mmnode.size << PAGE_SHIFT;
 	size_t unmapped_len = 0;
+	int ret;
 
 	if (WARN_ON(!mapping->active))
 		return;
@@ -484,8 +556,22 @@ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
 		unmapped_len += pgsize * pgcount;
 	}
 
-	panfrost_mmu_flush_range(pfdev, mapping->mmu,
-				 mapping->mmnode.start << PAGE_SHIFT, len);
+	ret = panfrost_mmu_flush_range(pfdev, mapping->mmu,
+				       mapping->mmnode.start << PAGE_SHIFT, len);
+	if (ret) {
+		dev_err(pfdev->dev, "MMU unmap flush failed on AS%d: %d\n",
+			mapping->mmu->as, ret);
+		spin_lock(&pfdev->as_lock);
+		if (mapping->mmu->as >= 0) {
+			u32 mask = BIT(mapping->mmu->as) |
+				   BIT(16 + mapping->mmu->as);
+
+			panfrost_mmu_disable(pfdev, mapping->mmu->as);
+			pfdev->as_faulty_mask |= mask;
+			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+		}
+		spin_unlock(&pfdev->as_lock);
+	}
 	mapping->active = false;
 }
 
@@ -635,8 +721,19 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 	if (ret)
 		goto err_map;
 
-	mmu_map_sg(pfdev, bomapping->mmu, addr,
-		   IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);
+	ret = mmu_map_sg(pfdev, bomapping->mmu, addr,
+			 IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);
+	if (ret) {
+		dma_unmap_sgtable(pfdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(sgt);
+		for (i = page_offset; i < page_offset + NUM_FAULT_PAGES; i++) {
+			if (pages[i]) {
+				put_page(pages[i]);
+				pages[i] = NULL;
+			}
+		}
+		goto err_unlock;
+	}
 
 	bomapping->active = true;
 	bo->heap_rss_size += SZ_2M;
@@ -668,8 +765,10 @@ static void panfrost_mmu_release_ctx(struct kref *kref)
 	spin_lock(&pfdev->as_lock);
 	if (mmu->as >= 0) {
 		pm_runtime_get_noresume(pfdev->dev);
-		if (pm_runtime_active(pfdev->dev))
-			panfrost_mmu_disable(pfdev, mmu->as);
+		if (pm_runtime_active(pfdev->dev) &&
+		    panfrost_mmu_disable(pfdev, mmu->as))
+			dev_err(pfdev->dev, "MMU disable failed on AS%d\n",
+				mmu->as);
 		pm_runtime_put_autosuspend(pfdev->dev);
 
 		clear_bit(mmu->as, &pfdev->as_alloc_mask);
@@ -876,7 +975,10 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 			pfdev->as_faulty_mask |= mask;
 
 			/* Disable the MMU to kill jobs on this AS. */
-			panfrost_mmu_disable(pfdev, as);
+			if (panfrost_mmu_disable(pfdev, as))
+				dev_err(pfdev->dev,
+					"MMU disable failed on faulty AS%d\n",
+					as);
 			spin_unlock(&pfdev->as_lock);
 		}
 
