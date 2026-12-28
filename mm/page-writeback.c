@@ -684,7 +684,8 @@ static u64 bdi_get_bytes(unsigned int ratio)
 	u64 bytes;
 
 	global_dirty_limits(&background_thresh, &dirty_thresh);
-	bytes = (dirty_thresh * PAGE_SIZE * ratio) / BDI_RATIO_SCALE / 100;
+	bytes = div_u64((u64)dirty_thresh * PAGE_SIZE * ratio,
+			100 * BDI_RATIO_SCALE);
 
 	return bytes;
 }
