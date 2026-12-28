@@ -47,6 +47,7 @@
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
@@ -404,7 +405,7 @@ out:
 	cpufreq_cpu_put(policy);
 }
 
-/* Back on the A15s (suspend, unload); bl_mutex not held. */
+/* Back on the A15s (suspend, reboot, unload); bl_mutex not held. */
 static int bl_to_a15(unsigned int tries)
 {
 	int ret = 0;
@@ -437,6 +438,7 @@ static int bl_init(struct cpufreq_policy *policy)
 	policy->freq_table = bl_table;
 	policy->cpuinfo.transition_latency = 140 * NSEC_PER_USEC;
 	policy->dvfs_possible_from_any_cpu = true;
+	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(bl[EXYNOS5420_CLUSTER_A15].dev) / 1000;
 	/* The core tracks commands. Reading a park as a target loses reversals. */
 	policy->cur = bl_read_clock(exynos5420_cluster_current());
 	if (!policy->cur)
@@ -454,6 +456,23 @@ static void bl_exit(struct cpufreq_policy *policy)
 					 policy->related_cpus);
 }
 
+/*
+ * Before system sleep and a restart. Not cpufreq_generic_suspend(): with a
+ * switch pending, policy->cur is the requested clock and not the real one, so
+ * that could skip the change. No migration here, CPU hotplug is off.
+ */
+static int bl_suspend(struct cpufreq_policy *policy)
+{
+	int ret = 0;
+
+	mutex_lock(&bl_mutex);
+	if (policy->suspend_freq &&
+	    exynos5420_cluster_current() == EXYNOS5420_CLUSTER_A15)
+		ret = bl_set_rate(EXYNOS5420_CLUSTER_A15, policy->suspend_freq);
+	mutex_unlock(&bl_mutex);
+	return ret;
+}
+
 static struct cpufreq_driver bl_driver = {
 	.name		= "exynos5420-bl",
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
@@ -463,6 +482,7 @@ static struct cpufreq_driver bl_driver = {
 	.target		= bl_target,
 	.init		= bl_init,
 	.exit		= bl_exit,
+	.suspend	= bl_suspend,
 };
 
 static int bl_enable_set(const char *val, const struct kernel_param *kp)
@@ -648,6 +668,21 @@ static int bl_pm_notify(struct notifier_block *nb, unsigned long ev, void *p)
 }
 
 /*
+ * A reset keeps the CPU supplies. Restart from the A15s, where bl_suspend()
+ * then sets a voltage that is enough for the boot loader.
+ */
+static int bl_reboot_notify(struct notifier_block *nb, unsigned long ev, void *p)
+{
+	WRITE_ONCE(bl_frozen, true);
+	bl_to_a15(50);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block bl_reboot_nb = {
+	.notifier_call = bl_reboot_notify,
+};
+
+/*
  * Before cpu_hotplug_pm_callback() (priority 0), which disables CPU hotplug
  * at PM_SUSPEND_PREPARE: the migration takes CPUs 1-3 offline.
  */
@@ -772,10 +807,12 @@ static int bl_probe(struct platform_device *pdev)
 	ret = register_pm_notifier(&bl_pm_nb);
 	if (ret)
 		goto put;
+	register_reboot_notifier(&bl_reboot_nb);
 	ret = cpufreq_register_driver(&bl_driver);
 	if (ret) {
 		WRITE_ONCE(bl_frozen, true);
 		cancel_delayed_work_sync(&bl_work);
+		unregister_reboot_notifier(&bl_reboot_nb);
 		unregister_pm_notifier(&bl_pm_nb);
 		goto put;
 	}
@@ -832,6 +869,7 @@ static void bl_remove(struct platform_device *pdev)
 	bl_min_req_added = false;
 	cpufreq_unregister_driver(&bl_driver);
 	cancel_delayed_work_sync(&bl_work);
+	unregister_reboot_notifier(&bl_reboot_nb);
 	unregister_pm_notifier(&bl_pm_nb);
 	kfree(bl_table);
 	bl_put_cluster(&bl[EXYNOS5420_CLUSTER_KFC], NULL);
