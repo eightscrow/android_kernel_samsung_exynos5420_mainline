@@ -241,6 +241,9 @@ struct fimd_context {
 	bool				streams_pending;
 	u32				color_gain;
 	bool				color_gain_pending;
+	/* bus priority: AXI masters 0 and 1, memory controllers 0 and 1 */
+	void __iomem			*bts[2];
+	void __iomem			*drex[2];
 	bool				has_mic;	/* the output goes there */
 	bool				suspended;
 	bool				dp_clk_enabled;
@@ -1354,6 +1357,54 @@ static void fimd_disable_plane(struct exynos_drm_crtc *crtc,
 		fimd_enable_shadow_channel_path(ctx, win, false);
 }
 
+/*
+ * Four or five full-screen windows need the display ahead of the other
+ * masters. The AXI master settings are lost with the power domain and the
+ * memory controller ones in system sleep, so write them on every enable.
+ */
+static void fimd_set_bus_priority(struct fimd_context *ctx)
+{
+	static const struct { u16 reg; u32 val; } bts[] = {
+		{ 0x200, 0x8888 },	/* read channel priority */
+		{ 0x204, 0xffdf },	/* read token maximum */
+		{ 0x20c, 0x18 },	/* read bandwidth upper boundary */
+		{ 0x210, 0x1 },		/* read bandwidth lower boundary */
+		{ 0x214, 0x8 },		/* read initial token */
+		{ 0x100, 0x1 },		/* read QoS control */
+	}, drex[] = {
+		{ 0xd8, 0x0 },		/* wait limits of priorities 15, 12, 8 */
+		{ 0xc0, 0x80 },
+		{ 0xa0, 0x80 },
+		{ 0x100, 0x33 },	/* reserve data buffer entries */
+		{ 0x104, 0x88588858 },	/* entries to reserve for each port */
+		{ 0x214, 0x01000604 },	/* back pressure limits, read and write */
+		{ 0x224, 0x01000604 },
+		{ 0x234, 0x01000604 },
+		{ 0x244, 0x01000604 },
+		{ 0x218, 0x01000604 },
+		{ 0x228, 0x01000604 },
+		{ 0x238, 0x01000604 },
+		{ 0x248, 0x01000604 },
+		{ 0x210, 0x1 },		/* back pressure of ports 0 to 3 */
+		{ 0x220, 0x1 },
+		{ 0x230, 0x1 },
+		{ 0x240, 0x1 },
+	};
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->bts); i++) {
+		if (!ctx->bts[i])
+			continue;
+		writel(0, ctx->bts[i] + 0x100);
+		for (j = 0; j < ARRAY_SIZE(bts); j++)
+			writel(bts[j].val, ctx->bts[i] + bts[j].reg);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ctx->drex); i++)
+		for (j = 0; ctx->drex[i] && j < ARRAY_SIZE(drex); j++)
+			writel(drex[j].val, ctx->drex[i] + drex[j].reg);
+}
+
 static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
 {
 	struct fimd_context *ctx = crtc->ctx;
@@ -1373,6 +1424,7 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
 	/* no valid value, so that the first update writes the register */
 	ctx->color_gain = U32_MAX;
 	ctx->color_gain_pending = false;
+	fimd_set_bus_priority(ctx);
 
 	/* if vblank was enabled status, enable it again. */
 	if (test_and_clear_bit(0, &ctx->irq_flags))
@@ -1701,12 +1753,22 @@ static const struct component_ops fimd_component_ops = {
 	.unbind = fimd_unbind,
 };
 
+static void __iomem *fimd_optional_regs(struct platform_device *pdev,
+					const char *name)
+{
+	struct resource *res;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+
+	return res ? devm_ioremap_resource(&pdev->dev, res) : NULL;
+}
+
 static int fimd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct fimd_context *ctx;
 	struct device_node *i80_if_timings, *remote;
-	int ret;
+	int i, ret;
 
 	if (!dev->of_node)
 		return -ENODEV;
@@ -1790,6 +1852,15 @@ static int fimd_probe(struct platform_device *pdev)
 	ctx->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(ctx->regs))
 		return PTR_ERR(ctx->regs);
+
+	for (i = 0; i < ARRAY_SIZE(ctx->bts); i++) {
+		ctx->bts[i] = fimd_optional_regs(pdev, i ? "bts1" : "bts0");
+		if (IS_ERR(ctx->bts[i]))
+			return PTR_ERR(ctx->bts[i]);
+		ctx->drex[i] = fimd_optional_regs(pdev, i ? "drex1" : "drex0");
+		if (IS_ERR(ctx->drex[i]))
+			return PTR_ERR(ctx->drex[i]);
+	}
 
 	ret = platform_get_irq_byname(pdev, ctx->i80_if ? "lcd_sys" : "vsync");
 	if (ret < 0)
