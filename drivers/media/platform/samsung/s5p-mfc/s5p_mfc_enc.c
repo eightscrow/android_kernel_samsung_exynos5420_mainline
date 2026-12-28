@@ -1234,6 +1234,8 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 	struct s5p_mfc_buf *mb_entry;
 	unsigned long enc_y_addr = 0, enc_c_addr = 0, enc_c_1_addr = 0;
 	unsigned long mb_y_addr, mb_c_addr, mb_c_1_addr;
+	u64 ts = 0;
+	bool have_ts = false;
 	int slice_type;
 	unsigned int strm_size;
 	bool src_ready;
@@ -1262,6 +1264,8 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
 					== mb_c_1_addr) {
+				ts = mb_entry->b->vb2_buf.timestamp;
+				have_ts = true;
 				list_del(&mb_entry->list);
 				ctx->src_queue_cnt--;
 				vb2_buffer_done(&mb_entry->b->vb2_buf,
@@ -1283,6 +1287,8 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 				mb_c_1_addr = 0;
 			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
 					== mb_c_1_addr) {
+				ts = mb_entry->b->vb2_buf.timestamp;
+				have_ts = true;
 				list_del(&mb_entry->list);
 				ctx->ref_queue_cnt--;
 				vb2_buffer_done(&mb_entry->b->vb2_buf,
@@ -1309,6 +1315,11 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 									list);
 		list_del(&mb_entry->list);
 		ctx->dst_queue_cnt--;
+		if (have_ts)
+			mb_entry->b->vb2_buf.timestamp = ts;
+		else
+			mfc_debug(2, "No source match for encoded frame (slice=%d)\n",
+				  slice_type);
 		switch (slice_type) {
 		case S5P_FIMV_ENC_SI_SLICE_TYPE_I:
 			mb_entry->b->flags |= V4L2_BUF_FLAG_KEYFRAME;
@@ -1319,6 +1330,11 @@ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
 		case S5P_FIMV_ENC_SI_SLICE_TYPE_B:
 			mb_entry->b->flags |= V4L2_BUF_FLAG_BFRAME;
 			break;
+		}
+		if (ctx->state == MFCINST_FINISHING &&
+		    list_empty(&ctx->ref_queue)) {
+			mb_entry->b->flags |= V4L2_BUF_FLAG_LAST;
+			ctx->eos_delivered = true;
 		}
 		vb2_set_plane_payload(&mb_entry->b->vb2_buf, 0, strm_size);
 		vb2_buffer_done(&mb_entry->b->vb2_buf, VB2_BUF_STATE_DONE);
@@ -2404,6 +2420,20 @@ static int vidioc_g_parm(struct file *file, void *priv,
 	return 0;
 }
 
+static int vidioc_try_encoder_cmd(struct file *file, void *priv,
+				  struct v4l2_encoder_cmd *cmd)
+{
+	switch (cmd->cmd) {
+	case V4L2_ENC_CMD_STOP:
+	case V4L2_ENC_CMD_START:
+		if (cmd->flags != 0)
+			return -EINVAL;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int vidioc_encoder_cmd(struct file *file, void *priv,
 			      struct v4l2_encoder_cmd *cmd)
 {
@@ -2436,6 +2466,27 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 				ctx->state = MFCINST_FINISHING;
 			else
 				buf->flags |= MFC_BUF_FLAG_EOS;
+			spin_unlock_irqrestore(&dev->irqlock, flags);
+		}
+		break;
+	case V4L2_ENC_CMD_START:
+		if (cmd->flags != 0)
+			return -EINVAL;
+
+		if (!ctx->vq_src.streaming)
+			return -EINVAL;
+
+		spin_lock_irqsave(&dev->irqlock, flags);
+		if (ctx->state == MFCINST_FINISHED) {
+			ctx->state = MFCINST_RUNNING;
+			ctx->pending_eos = false;
+			ctx->eos_delivered = false;
+			if (s5p_mfc_ctx_ready(ctx))
+				set_work_bit_irqsave(ctx);
+			spin_unlock_irqrestore(&dev->irqlock, flags);
+			vb2_clear_last_buffer_dequeued(&ctx->vq_dst);
+			s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
+		} else {
 			spin_unlock_irqrestore(&dev->irqlock, flags);
 		}
 		break;
@@ -2476,6 +2527,7 @@ static const struct v4l2_ioctl_ops s5p_mfc_enc_ioctl_ops = {
 	.vidioc_streamoff = vidioc_streamoff,
 	.vidioc_s_parm = vidioc_s_parm,
 	.vidioc_g_parm = vidioc_g_parm,
+	.vidioc_try_encoder_cmd = vidioc_try_encoder_cmd,
 	.vidioc_encoder_cmd = vidioc_encoder_cmd,
 	.vidioc_subscribe_event = vidioc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
@@ -2671,6 +2723,12 @@ static int s5p_mfc_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
 	struct s5p_mfc_dev *dev = ctx->dev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->irqlock, flags);
+	ctx->pending_eos = false;
+	ctx->eos_delivered = false;
+	spin_unlock_irqrestore(&dev->irqlock, flags);
 
 	if (IS_MFCV6_PLUS(dev) &&
 			(q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
@@ -2702,16 +2760,29 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 	unsigned long flags;
 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
 	struct s5p_mfc_dev *dev = ctx->dev;
+	bool wait_hw = false;
 
+	spin_lock_irqsave(&dev->irqlock, flags);
+	clear_work_bit(ctx);
 	if ((ctx->state == MFCINST_FINISHING ||
 		ctx->state == MFCINST_RUNNING) &&
-		dev->curr_ctx == ctx->num && dev->hw_lock) {
+		dev->curr_ctx == ctx->num && test_bit(0, &dev->hw_lock)) {
 		ctx->state = MFCINST_ABORT;
-		s5p_mfc_wait_for_done_ctx(ctx, S5P_MFC_R2H_CMD_FRAME_DONE_RET,
-					  0);
+		wait_hw = true;
 	}
-	ctx->state = MFCINST_FINISHED;
+	spin_unlock_irqrestore(&dev->irqlock, flags);
+
+	if (wait_hw) {
+		if (s5p_mfc_wait_for_done_ctx(ctx, S5P_MFC_R2H_CMD_EMPTY, 0))
+			mfc_err("MFC stop_streaming wait failed (state=%d)\n",
+				ctx->state);
+	}
+
 	spin_lock_irqsave(&dev->irqlock, flags);
+	ctx->state = MFCINST_FINISHED;
+	ctx->pending_eos = false;
+	ctx->eos_delivered = false;
+	clear_work_bit(ctx);
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
 		INIT_LIST_HEAD(&ctx->dst_queue);
@@ -2744,12 +2815,20 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
 		/* Mark destination as available for use by MFC */
 		spin_lock_irqsave(&dev->irqlock, flags);
+		if (ctx->state == MFCINST_FINISHED && ctx->pending_eos) {
+			ctx->pending_eos = false;
+			mfc_buf->b->flags |= V4L2_BUF_FLAG_LAST;
+			vb2_set_plane_payload(vb, 0, 0);
+			vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+			spin_unlock_irqrestore(&dev->irqlock, flags);
+			return;
+		}
 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
 		ctx->dst_queue_cnt++;
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		mfc_buf = &ctx->src_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		spin_lock_irqsave(&dev->irqlock, flags);
 		list_add_tail(&mfc_buf->list, &ctx->src_queue);
 		ctx->src_queue_cnt++;

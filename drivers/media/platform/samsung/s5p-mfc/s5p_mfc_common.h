@@ -743,6 +743,8 @@ struct s5p_mfc_ctx {
 	int is_10bit;
 	int is_422;
 	int stride[VB2_MAX_PLANE_COUNT];
+	bool pending_eos;
+	bool eos_delivered;
 };
 
 /*

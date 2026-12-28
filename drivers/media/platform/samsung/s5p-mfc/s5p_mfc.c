@@ -659,7 +659,9 @@ static void s5p_mfc_handle_init_buffers(struct s5p_mfc_ctx *ctx,
 	}
 }
 
-static void s5p_mfc_handle_stream_complete(struct s5p_mfc_ctx *ctx)
+static void s5p_mfc_handle_stream_complete(struct s5p_mfc_ctx *ctx,
+					   unsigned int reason,
+					   unsigned int err)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
 	struct s5p_mfc_buf *mb_entry;
@@ -668,13 +670,19 @@ static void s5p_mfc_handle_stream_complete(struct s5p_mfc_ctx *ctx)
 
 	ctx->state = MFCINST_FINISHED;
 
-	if (!list_empty(&ctx->dst_queue)) {
+	if (ctx->eos_delivered) {
+		ctx->eos_delivered = false;
+		ctx->pending_eos = false;
+	} else if (!list_empty(&ctx->dst_queue)) {
 		mb_entry = list_entry(ctx->dst_queue.next, struct s5p_mfc_buf,
 									list);
 		list_del(&mb_entry->list);
 		ctx->dst_queue_cnt--;
+		mb_entry->b->flags |= V4L2_BUF_FLAG_LAST;
 		vb2_set_plane_payload(&mb_entry->b->vb2_buf, 0, 0);
 		vb2_buffer_done(&mb_entry->b->vb2_buf, VB2_BUF_STATE_DONE);
+	} else {
+		ctx->pending_eos = true;
 	}
 
 	clear_work_bit(ctx);
@@ -682,7 +690,7 @@ static void s5p_mfc_handle_stream_complete(struct s5p_mfc_ctx *ctx)
 	WARN_ON(test_and_clear_bit(0, &dev->hw_lock) == 0);
 
 	s5p_mfc_clock_off(dev);
-	wake_up(&ctx->queue);
+	wake_up_ctx(ctx, reason, err);
 	s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
 }
 
@@ -728,7 +736,7 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 			if (ctx->state == MFCINST_FINISHING &&
 						list_empty(&ctx->ref_queue)) {
 				s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
-				s5p_mfc_handle_stream_complete(ctx);
+				s5p_mfc_handle_stream_complete(ctx, reason, err);
 				break;
 			}
 			s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
@@ -773,9 +781,7 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 
 	case S5P_MFC_R2H_CMD_COMPLETE_SEQ_RET:
 		s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
-		ctx->int_type = reason;
-		ctx->int_err = err;
-		s5p_mfc_handle_stream_complete(ctx);
+		s5p_mfc_handle_stream_complete(ctx, reason, err);
 		break;
 
 	case S5P_MFC_R2H_CMD_DPB_FLUSH_RET:
