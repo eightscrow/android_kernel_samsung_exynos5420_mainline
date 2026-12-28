@@ -469,18 +469,23 @@ static void s5p_mfc_release_dev_context_buffer_v6(struct s5p_mfc_dev *dev)
 	s5p_mfc_release_priv_buf(dev, &dev->ctx_buf);
 }
 
-static int calc_plane(int width, int height)
+/* Rows of a plane with the padding of the firmware */
+static int calc_rows(int width, int height)
 {
-	int mbX, mbY;
-
-	mbX = DIV_ROUND_UP(width, S5P_FIMV_NUM_PIXELS_IN_MB_ROW_V6);
-	mbY = DIV_ROUND_UP(height, S5P_FIMV_NUM_PIXELS_IN_MB_COL_V6);
+	int mbY = DIV_ROUND_UP(height, S5P_FIMV_NUM_PIXELS_IN_MB_COL_V6);
 
 	if (width * height < S5P_FIMV_MAX_FRAME_SIZE_V6)
 		mbY = (mbY + 1) / 2 * 2;
 
+	return mbY * S5P_FIMV_NUM_PIXELS_IN_MB_ROW_V6;
+}
+
+static int calc_plane(int width, int height)
+{
+	int mbX = DIV_ROUND_UP(width, S5P_FIMV_NUM_PIXELS_IN_MB_ROW_V6);
+
 	return (mbX * S5P_FIMV_NUM_PIXELS_IN_MB_COL_V6) *
-		(mbY * S5P_FIMV_NUM_PIXELS_IN_MB_ROW_V6);
+		calc_rows(width, height);
 }
 
 static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
@@ -494,6 +499,17 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 			ctx->img_height, ctx->buf_width, ctx->buf_height);
 
 	switch (ctx->dst_fmt->fourcc) {
+	case V4L2_PIX_FMT_NV12:
+		/*
+		 * The client finds CbCr behind the rows that the format
+		 * reports, so these have to be the padded ones.
+		 */
+		ctx->buf_height = calc_rows(ctx->buf_width, ctx->img_height);
+		ctx->stride[0] = ctx->buf_width;
+		ctx->stride[1] = ctx->buf_width;
+		ctx->luma_size = ctx->buf_width * ctx->buf_height;
+		ctx->chroma_size = ctx->buf_width * (ctx->buf_height / 2);
+		break;
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_NV21M:
 		ctx->stride[0] = ALIGN(ctx->img_width, S5P_FIMV_NV12MT_HALIGN_V6);
@@ -603,6 +619,23 @@ static int s5p_mfc_set_dec_stream_buffer_v6(struct s5p_mfc_ctx *ctx,
 	return 0;
 }
 
+static unsigned int s5p_mfc_dec_frame_options(struct s5p_mfc_ctx *ctx)
+{
+	unsigned int reg = 0;
+
+	/* Setup loop filter, for decoding this is only valid for MPEG4 */
+	if (ctx->codec_mode == S5P_MFC_CODEC_MPEG4_DEC) {
+		mfc_debug(2, "Set loop filter to: %d\n",
+				ctx->loop_filter_mpeg4);
+		reg |= (ctx->loop_filter_mpeg4 <<
+				S5P_FIMV_D_OPT_LF_CTRL_SHIFT_V6);
+	}
+	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16)
+		reg |= (0x1 << S5P_FIMV_D_OPT_TILE_MODE_SHIFT_V6);
+
+	return reg;
+}
+
 /* Set decoding frame buffer */
 static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 {
@@ -620,6 +653,11 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 	mfc_debug(2, "Buf1: %p (%d)\n", (void *)buf_addr1, buf_size1);
 	mfc_debug(2, "Total DPB COUNT: %d\n", ctx->total_dpb_count);
 	mfc_debug(2, "Setting display delay to %d\n", ctx->display_delay);
+
+	/* the client can choose another pixel format after the header */
+	if (IS_MFCV7_PLUS(dev) || IS_MFCV6_V2(dev))
+		writel(s5p_mfc_dec_frame_options(ctx),
+		       mfc_regs->d_init_buffer_options);
 
 	writel(ctx->total_dpb_count, mfc_regs->d_num_dpb);
 	writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
@@ -1776,15 +1814,7 @@ static int s5p_mfc_init_decode_v6(struct s5p_mfc_ctx *ctx)
 		reg = 0;
 	}
 
-	/* Setup loop filter, for decoding this is only valid for MPEG4 */
-	if (ctx->codec_mode == S5P_MFC_CODEC_MPEG4_DEC) {
-		mfc_debug(2, "Set loop filter to: %d\n",
-				ctx->loop_filter_mpeg4);
-		reg |= (ctx->loop_filter_mpeg4 <<
-				S5P_FIMV_D_OPT_LF_CTRL_SHIFT_V6);
-	}
-	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16)
-		reg |= (0x1 << S5P_FIMV_D_OPT_TILE_MODE_SHIFT_V6);
+	reg |= s5p_mfc_dec_frame_options(ctx);
 
 	if (IS_MFCV7_PLUS(dev) || IS_MFCV6_V2(dev))
 		writel(reg, mfc_regs->d_init_buffer_options);
@@ -1972,13 +2002,12 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
 	/* Get the next source buffer */
 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
 	temp_vb->flags |= MFC_BUF_FLAG_USED;
-	s5p_mfc_set_dec_stream_buffer_v6(ctx,
-		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0),
-			ctx->consumed_stream,
-			temp_vb->b->vb2_buf.planes[0].bytesused);
+	s5p_mfc_set_dec_stream_buffer_v6(ctx, temp_vb->cookie.stream,
+					 temp_vb->stream_start + ctx->consumed_stream,
+					 temp_vb->stream_size - ctx->consumed_stream);
 
 	dev->curr_ctx = ctx->num;
-	if (temp_vb->b->vb2_buf.planes[0].bytesused == 0) {
+	if (!temp_vb->stream_size) {
 		last_frame = 1;
 		mfc_debug(2, "Setting ctx->state to FINISHING\n");
 		ctx->state = MFCINST_FINISHING;
@@ -2059,10 +2088,10 @@ static inline void s5p_mfc_run_init_dec(struct s5p_mfc_ctx *ctx)
 	/* Initializing decoding - parsing header */
 	mfc_debug(2, "Preparing to init decoding.\n");
 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
-	mfc_debug(2, "Header size: %d\n", temp_vb->b->vb2_buf.planes[0].bytesused);
-	s5p_mfc_set_dec_stream_buffer_v6(ctx,
-		vb2_dma_contig_plane_dma_addr(&temp_vb->b->vb2_buf, 0), 0,
-			temp_vb->b->vb2_buf.planes[0].bytesused);
+	mfc_debug(2, "Header size: %u\n", temp_vb->stream_size);
+	s5p_mfc_set_dec_stream_buffer_v6(ctx, temp_vb->cookie.stream,
+					 temp_vb->stream_start,
+					 temp_vb->stream_size);
 	dev->curr_ctx = ctx->num;
 	s5p_mfc_init_decode_v6(ctx);
 }

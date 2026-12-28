@@ -127,6 +127,29 @@ static void wake_up_dev(struct s5p_mfc_dev *dev, unsigned int reason,
 	wake_up(&dev->queue);
 }
 
+/*
+ * Codec2 writes imported buffers through a cached mapping without notifying
+ * the exporter. Write that part of the plane back to memory. The pages behind
+ * the IOMMU are not contiguous.
+ */
+void s5p_mfc_clean_plane(struct vb2_buffer *vb, unsigned int plane,
+			 unsigned int start, unsigned int end)
+{
+	struct vb2_queue *vq = vb->vb2_queue;
+	struct device *dev = vq->alloc_devs[plane] ? : vq->dev;
+	unsigned int len;
+
+	if (vq->memory != VB2_MEMORY_DMABUF)
+		return;
+
+	for (; start < end; start += len) {
+		dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, plane) + start;
+
+		len = min_t(unsigned int, end - start, PAGE_SIZE - offset_in_page(addr));
+		dma_sync_single_for_device(dev, addr, len, DMA_TO_DEVICE);
+	}
+}
+
 void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq)
 {
 	struct s5p_mfc_buf *b;
@@ -314,7 +337,8 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 	struct s5p_mfc_dev *dev = ctx->dev;
 	struct s5p_mfc_buf  *dst_buf;
 	u32 dspl_y_addr;
-	unsigned int frame_type;
+	const struct s5p_mfc_raw_info *raw = &ctx->raw_buf;
+	unsigned int frame_type, i;
 
 	dspl_y_addr = (u32)s5p_mfc_hw_call(dev->mfc_ops, get_dspl_y_adr, dev);
 	if (IS_MFCV6_PLUS(dev))
@@ -352,10 +376,9 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 			else
 				dst_buf->b->field =
 							V4L2_FIELD_INTERLACED;
-			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 0,
-						ctx->luma_size);
-			vb2_set_plane_payload(&dst_buf->b->vb2_buf, 1,
-						ctx->chroma_size);
+			for (i = 0; i < raw->num_planes; i++)
+				vb2_set_plane_payload(&dst_buf->b->vb2_buf, i,
+						      raw->plane_size[i]);
 			clear_bit(dst_buf->b->vb2_buf.index,
 							&ctx->dec_dst_flag);
 
@@ -365,6 +388,17 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 			break;
 		}
 	}
+}
+
+/* The client reads the format of the CAPTURE queue after this event */
+static void s5p_mfc_queue_source_change(struct s5p_mfc_ctx *ctx)
+{
+	static const struct v4l2_event event = {
+		.type = V4L2_EVENT_SOURCE_CHANGE,
+		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+	};
+
+	v4l2_event_queue_fh(&ctx->fh, &event);
 }
 
 /* Handle frame decoding interrupt */
@@ -403,16 +437,8 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 	/* All frames remaining in the buffer have been extracted  */
 	if (dst_frame_status == S5P_FIMV_DEC_STATUS_DECODING_EMPTY) {
 		if (ctx->state == MFCINST_RES_CHANGE_FLUSH) {
-			static const struct v4l2_event ev_src_ch = {
-				.type = V4L2_EVENT_SOURCE_CHANGE,
-				.u.src_change.changes =
-					V4L2_EVENT_SRC_CH_RESOLUTION,
-			};
-
-			s5p_mfc_handle_frame_all_extracted(ctx);
+			/* the last buffers wait for the event, see seq_done */
 			ctx->state = MFCINST_RES_CHANGE_END;
-			v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
-
 			goto leave_handle_frame;
 		} else {
 			s5p_mfc_handle_frame_all_extracted(ctx);
@@ -439,7 +465,7 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 		if (ctx->codec_mode != S5P_MFC_CODEC_H264_DEC &&
 			ctx->codec_mode != S5P_MFC_CODEC_VP8_DEC &&
 			ctx->consumed_stream + STUFF_BYTE <
-			src_buf->b->vb2_buf.planes[0].bytesused) {
+			src_buf->stream_size) {
 			/* Run MFC again on the same buffer */
 			mfc_debug(2, "Running again the same buffer\n");
 			ctx->after_packed_pb = 1;
@@ -459,8 +485,7 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 		}
 	}
 leave_handle_frame:
-	if ((ctx->src_queue_cnt == 0 && ctx->state != MFCINST_FINISHING)
-				    || ctx->dst_queue_cnt < ctx->pb_count)
+	if (!s5p_mfc_dec_ctx_ready(ctx))
 		clear_work_bit(ctx);
 	s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
 	wake_up_ctx(ctx, reason, err);
@@ -517,6 +542,7 @@ static void s5p_mfc_handle_error(struct s5p_mfc_dev *dev,
 static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 				 unsigned int reason, unsigned int err)
 {
+	bool changed = ctx && ctx->state == MFCINST_RES_CHANGE_END;
 	struct s5p_mfc_dev *dev;
 
 	if (!ctx)
@@ -531,7 +557,7 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 		ctx->img_height = s5p_mfc_hw_call(dev->mfc_ops, get_img_height,
 				dev);
 
-		s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
+		s5p_mfc_dec_calc_raw_buf(ctx);
 
 		ctx->pb_count = s5p_mfc_hw_call(dev->mfc_ops, get_dpb_count,
 				dev);
@@ -545,6 +571,19 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 		else
 			ctx->state = MFCINST_HEAD_PARSED;
 
+		/*
+		 * Not before the header is parsed: a seek can take it away
+		 * and the client would wait for a format that never comes.
+		 */
+		if (ctx->state == MFCINST_HEAD_PARSED) {
+			s5p_mfc_queue_source_change(ctx);
+			if (changed) {
+				/* The last buffers of the old format */
+				s5p_mfc_handle_frame_all_extracted(ctx);
+				ctx->state = MFCINST_HEAD_PARSED;
+			}
+		}
+
 		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
 				!list_empty(&ctx->src_queue)) {
@@ -554,12 +593,14 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 					struct s5p_mfc_buf, list);
 			if (s5p_mfc_hw_call(dev->mfc_ops, get_consumed_stream,
 						dev) <
-					src_buf->b->vb2_buf.planes[0].bytesused)
+					src_buf->stream_size)
 				ctx->head_processed = 0;
 			else
 				ctx->head_processed = 1;
 		} else {
-			ctx->head_processed = 1;
+			/* a VP8 header is part of the first frame's buffer */
+			ctx->head_processed =
+				ctx->codec_mode != S5P_MFC_CODEC_VP8_DEC;
 		}
 	}
 	s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
@@ -879,7 +920,7 @@ static int s5p_mfc_open(struct file *file)
 	q->drv_priv = ctx;
 	q->lock = &dev->mfc_mutex;
 	if (vdev == dev->vfd_dec) {
-		q->io_modes = VB2_MMAP;
+		q->io_modes = VB2_MMAP | VB2_DMABUF;
 		q->ops = get_dec_queue_ops();
 	} else if (vdev == dev->vfd_enc) {
 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
@@ -907,7 +948,7 @@ static int s5p_mfc_open(struct file *file)
 	q->drv_priv = ctx;
 	q->lock = &dev->mfc_mutex;
 	if (vdev == dev->vfd_dec) {
-		q->io_modes = VB2_MMAP;
+		q->io_modes = VB2_MMAP | VB2_DMABUF;
 		q->ops = get_dec_queue_ops();
 	} else if (vdev == dev->vfd_enc) {
 		q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;

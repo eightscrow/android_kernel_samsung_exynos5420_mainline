@@ -187,6 +187,8 @@ struct s5p_mfc_buf {
 		} raw;
 		size_t stream;
 	} cookie;
+	unsigned int stream_start;
+	unsigned int stream_size;
 	int flags;
 };
 
@@ -544,6 +546,15 @@ struct s5p_mfc_codec_ops {
 	(((c)->c_ops->op) ?					\
 		((c)->c_ops->op(args)) : 0)
 
+/*
+ * struct s5p_mfc_raw_info - memory planes of an uncompressed picture
+ */
+struct s5p_mfc_raw_info {
+	unsigned int num_planes;
+	unsigned int stride[VB2_MAX_PLANES];
+	unsigned int plane_size[VB2_MAX_PLANES];
+};
+
 /**
  * struct s5p_mfc_ctx - This struct contains the instance context
  *
@@ -572,6 +583,7 @@ struct s5p_mfc_codec_ops {
  * @buf_height:		height of the buffer for processed image
  * @luma_size:		size of a luma plane
  * @chroma_size:	size of a chroma plane
+ * @raw_buf:		planes of a decoded picture as the client sees them
  * @mv_size:		size of a motion vectors buffer
  * @consumed_stream:	number of bytes that have been used so far from the
  *			decoding buffer
@@ -664,6 +676,7 @@ struct s5p_mfc_ctx {
 	int luma_size;
 	int chroma_size;
 	int chroma_size_1;
+	struct s5p_mfc_raw_info raw_buf;
 	int mv_size;
 
 	unsigned long consumed_stream;
@@ -781,6 +794,8 @@ void clear_work_bit_irqsave(struct s5p_mfc_ctx *ctx);
 void set_work_bit_irqsave(struct s5p_mfc_ctx *ctx);
 int s5p_mfc_get_new_ctx(struct s5p_mfc_dev *dev);
 void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
+void s5p_mfc_clean_plane(struct vb2_buffer *vb, unsigned int plane,
+			 unsigned int start, unsigned int end);
 
 #define HAS_PORTNUM(dev)	(dev ? (dev->variant ? \
 				(dev->variant->port_num ? 1 : 0) : 0) : 0)
