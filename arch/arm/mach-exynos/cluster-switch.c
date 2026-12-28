@@ -57,6 +57,7 @@
 #include <linux/math64.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -128,7 +129,8 @@ static struct cs_stats cs_last;		/* last switch */
  * cpu[n] = logical CPU n in a parallel switch (0x01..0x0f before and in
  * cpu_suspend, 0x20..0x2f after, 0x30.. abort), inb[n] = the inbound stub on
  * core n (0x10 entered, 0x11 released, 0x12 outbound off, 0x1d parked,
- * 0x1e an outbound core stayed on), lead = last man / leader steps,
+ * 0x1e an outbound core stayed on), lead = last man / leader steps (0x01 and
+ * 0x02 around the notifiers),
  * single = the single-CPU switch (suspend path).
  */
 #define CS_TRACE_MAGIC		0x43535452	/* "CSTR" */
@@ -662,13 +664,42 @@ struct cs_par {
 	u32 mpidr_after[4], actlr_after[4];
 	u64 t_in, t_alive, t_resumed, t_done;
 	bool ob_off_tmo, ob_cluster_tmo, ib_common_on;
+	bool refused;			/* by a notifier: nothing was touched */
 };
 
 static struct cs_par cs_par;
+
+/*
+ * Raw: CPU0 calls it with every other CPU stopped, so nothing can hold a lock.
+ * Registration only adds to the list, which is done before the first switch.
+ */
+static RAW_NOTIFIER_HEAD(cs_notifier);
+
+int exynos5420_cluster_register_notifier(struct notifier_block *nb)
+{
+	int ret;
+
+	cpus_write_lock();
+	ret = raw_notifier_chain_register(&cs_notifier, nb);
+	cpus_write_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos5420_cluster_register_notifier);
+
+int exynos5420_cluster_unregister_notifier(struct notifier_block *nb)
+{
+	int ret;
+
+	cpus_write_lock();
+	ret = raw_notifier_chain_unregister(&cs_notifier, nb);
+	cpus_write_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos5420_cluster_unregister_notifier);
 static DEFINE_RAW_SPINLOCK(cs_par_lock);
 
 /* stats (debugfs) */
-static unsigned int cs_par_ok, cs_par_abort, cs_fallback, cs_hp_ok;
+static unsigned int cs_par_ok, cs_par_abort, cs_par_refused, cs_fallback, cs_hp_ok;
 static u32 cs_par_last_us, cs_par_max_us, cs_hp_last_us, cs_hp_max_us;
 static struct cs_par cs_par_last;	/* copy of the last parallel attempt */
 static unsigned long cs_lost;	/* CPUs a hotplug migration lost: retried */
@@ -728,6 +759,7 @@ static int cs_par_fn(void *data)
 	struct cs_par *p = data;
 	unsigned int n = smp_processor_id();
 	bool lead = n == p->leader, pm_in = false, tick_in = false;
+	bool entered = false;
 	unsigned int us, i;
 	u32 f;
 	int ret;
@@ -740,6 +772,22 @@ static int cs_par_fn(void *data)
 	cs_par_sync(p, 0);
 	CS_TR_CPU(n, 0x02);
 
+	if (lead && !atomic_read(&p->fail)) {
+		/* the leader is the lowest online CPU, so CPU0 */
+		CS_TR_LEAD(0x01);
+		ret = raw_notifier_call_chain_robust(&cs_notifier,
+						     EXYNOS5420_CLUSTER_ENTER,
+						     EXYNOS5420_CLUSTER_EXIT, NULL);
+		ret = notifier_to_errno(ret);
+		if (ret) {
+			p->refused = true;
+			p->err[n] = ret;
+			atomic_inc(&p->fail);
+		} else {
+			entered = true;
+		}
+		CS_TR_LEAD(0x02);
+	}
 	if (lead) {
 		p->t_in = ktime_get_mono_fast_ns();
 		/* a powered core in the target cluster can only be firmware's */
@@ -882,6 +930,7 @@ static int cs_par_fn(void *data)
 					     S5P_CORE_LOCAL_PWR_EN, 0, 10000);
 		cs_crumb(CS_CRUMB(0x44 | (cs_mpidr() & 0xf00)));
 		p->t_done = ktime_get_mono_fast_ns();
+		raw_notifier_call_chain(&cs_notifier, EXYNOS5420_CLUSTER_EXIT, NULL);
 		CS_TR_LEAD(0x2f);
 	}
 	CS_TR_CPU(n, 0x2f);
@@ -915,6 +964,8 @@ abort:
 			pmu_raw_writel(0, EXYNOS_COMMON_CONFIGURATION(p->ib));
 		}
 		cs_ns_write(0, EXYNOS_NS_SWITCH_ADDR);
+		if (entered)
+			raw_notifier_call_chain(&cs_notifier, EXYNOS5420_CLUSTER_EXIT, NULL);
 	}
 	CS_TR_CPU(n, 0x3f);
 	return p->err[n & 3] ? p->err[n & 3] : -EAGAIN;
@@ -946,6 +997,10 @@ static int cs_migrate_parallel(unsigned int target)
 	ret = stop_machine_cpuslocked(cs_par_fn, p, cpu_online_mask);
 	cs_par_last_total_us = ktime_us_delta(ktime_get(), t0);
 	cs_par_last = *p;
+	if (ret && p->refused) {
+		cs_par_refused++;
+		return -EAGAIN;
+	}
 	if (ret) {
 		cs_par_abort++;
 		pr_warn("parallel switch to %u aborted (%d): err %d %d %d %d\n",
@@ -1023,8 +1078,8 @@ static int cs_show(struct seq_file *m, void *v)
 	seq_putc(m, '\n');
 	cpus_read_unlock();
 	cs_seq_stats(m, "last", &cs_last);
-	seq_printf(m, "parallel=%d ok=%u aborts=%u fallbacks=%u last_us=%u max_us=%u | hotplug ok=%u last_us=%u max_us=%u lost=%#lx\n",
-		   cs_parallel, cs_par_ok, cs_par_abort, cs_fallback,
+	seq_printf(m, "parallel=%d ok=%u aborts=%u refused=%u fallbacks=%u last_us=%u max_us=%u | hotplug ok=%u last_us=%u max_us=%u lost=%#lx\n",
+		   cs_parallel, cs_par_ok, cs_par_abort, cs_par_refused, cs_fallback,
 		   cs_par_last_us, cs_par_max_us, cs_hp_ok, cs_hp_last_us,
 		   cs_hp_max_us, cs_lost);
 	if (cs_par_last.ncpus) {
@@ -1085,9 +1140,14 @@ static int cs_move_boot_cpu(unsigned int target, bool roundtrip)
 		ret = -EBUSY;
 		goto out_irq;
 	}
-	ret = cpu_pm_enter();
+	ret = raw_notifier_call_chain_robust(&cs_notifier, EXYNOS5420_CLUSTER_ENTER,
+					     EXYNOS5420_CLUSTER_EXIT, NULL);
+	ret = notifier_to_errno(ret);
 	if (ret)
 		goto out_irq;
+	ret = cpu_pm_enter();
+	if (ret)
+		goto out_exit;
 	tick_suspend_local();
 
 	cs_rt.actlr_cpu0_start = cs_read_actlr();
@@ -1107,6 +1167,8 @@ static int cs_move_boot_cpu(unsigned int target, bool roundtrip)
 
 	tick_resume_local();
 	cpu_pm_exit();
+out_exit:
+	raw_notifier_call_chain(&cs_notifier, EXYNOS5420_CLUSTER_EXIT, NULL);
 out_irq:
 	local_irq_enable();
 	cpus_read_unlock();
@@ -1185,7 +1247,7 @@ static int cs_migrate(unsigned int target, int how)
 		cpus_read_lock();
 		ret = cs_migrate_parallel(target);
 		cpus_read_unlock();
-		if (!ret || how == CS_HOW_PAR)
+		if (!ret || how == CS_HOW_PAR || cs_par.refused)
 			goto lost;
 		cs_fallback++;
 		pr_warn("falling back to the hotplug migration\n");
@@ -1218,7 +1280,8 @@ out:
  * at cores 1-3 of @target and brought back.  Must not be called with the CPU
  * hotplug lock or a cpufreq policy lock held.  Returns 0 (on @target; a
  * secondary that failed to come back is logged and left offline) or a
- * negative error (still on the old cluster, CPUs restored).
+ * negative error (still on the old cluster, CPUs restored); -EAGAIN if a
+ * notifier refused the switch for now.
  */
 int exynos5420_cluster_migrate(unsigned int target)
 {

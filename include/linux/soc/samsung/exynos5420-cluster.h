@@ -10,6 +10,16 @@
 #include <linux/of.h>
 
 struct device;
+struct notifier_block;
+
+/*
+ * Events of the migration notifier. ENTER is called on CPU0 with interrupts
+ * off and every other CPU stopped; a callback that returns an error (see
+ * notifier_from_errno()) refuses the migration. EXIT follows every ENTER, on
+ * CPU0 of the cluster that runs then.
+ */
+#define EXYNOS5420_CLUSTER_ENTER	0
+#define EXYNOS5420_CLUSTER_EXIT		1
 
 #define EXYNOS5420_CLUSTER_A15	0
 #define EXYNOS5420_CLUSTER_KFC	1
@@ -18,10 +28,14 @@ struct device;
 unsigned int exynos5420_cluster_current(void);
 int exynos5420_cluster_migrate(unsigned int target);
 struct device *exynos5420_kfc_device(void);
+int exynos5420_cluster_register_notifier(struct notifier_block *nb);
+int exynos5420_cluster_unregister_notifier(struct notifier_block *nb);
 #else
 static inline unsigned int exynos5420_cluster_current(void) { return 0; }
 static inline int exynos5420_cluster_migrate(unsigned int target) { return -ENODEV; }
 static inline struct device *exynos5420_kfc_device(void) { return NULL; }
+static inline int exynos5420_cluster_register_notifier(struct notifier_block *nb) { return 0; }
+static inline int exynos5420_cluster_unregister_notifier(struct notifier_block *nb) { return 0; }
 #endif
 
 /*
