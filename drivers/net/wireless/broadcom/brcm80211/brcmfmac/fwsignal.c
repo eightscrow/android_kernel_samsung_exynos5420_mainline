@@ -1712,7 +1712,7 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 		/* allocate space for flow reorder info */
 		brcmf_dbg(INFO, "flow-%d: start, maxidx %d\n",
 			  flow_id, max_idx);
-		rfi = kzalloc(struct_size(rfi, pktslots, max_idx + 1),
+		rfi = kzalloc(struct_size(rfi, pktslots, U8_MAX + 1),
 			      GFP_ATOMIC);
 		if (rfi == NULL) {
 			bphy_err(drvr, "failed to alloc buffer\n");
@@ -1723,6 +1723,22 @@ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
 		ifp->drvr->reorder_flows[flow_id] = rfi;
 		rfi->max_idx = max_idx;
 	}
+
+	/* an index beyond the window would never be reached when flushing */
+	max_idx = rfi->max_idx;
+	if (flags & BRCMF_RXREORDER_NEW_HOLE)
+		max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+	cur_idx = 0;
+	if (flags & (BRCMF_RXREORDER_NEW_HOLE | BRCMF_RXREORDER_CURIDX_VALID))
+		cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
+	exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
+	if (cur_idx > max_idx || exp_idx > max_idx) {
+		bphy_err(drvr, "flow-%d: index outside of the window\n",
+			 flow_id);
+		brcmf_netif_rx(ifp, pkt);
+		return;
+	}
+
 	if (flags & BRCMF_RXREORDER_NEW_HOLE)  {
 		if (rfi->pend_pkts) {
 			brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
