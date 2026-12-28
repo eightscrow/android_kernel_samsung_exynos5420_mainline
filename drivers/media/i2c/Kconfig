@@ -137,6 +137,15 @@ config VIDEO_HI847
           To compile this driver as a module, choose M here: the
           module will be called hi847.
 
+config VIDEO_IMX134
+	tristate "Sony IMX134 sensor support"
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX134 raw camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx134.
+
 config VIDEO_IMX208
 	tristate "Sony IMX208 sensor support"
 	help
