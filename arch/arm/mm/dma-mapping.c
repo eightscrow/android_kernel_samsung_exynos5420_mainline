@@ -624,6 +624,32 @@ static void __arm_dma_free(struct device *dev, size_t size, void *cpu_addr,
 	kfree(buf);
 }
 
+#define MAINT_WINDOW_PAGES	32
+
+/*
+ * Batch full highmem pages when the caller can sleep. Handle partial
+ * pages and the fallback one page at a time.
+ */
+static bool dma_cache_maint_window(unsigned long pfn, enum dma_data_direction dir,
+				   void (*op)(const void *, size_t, int))
+{
+	struct page *pages[MAINT_WINDOW_PAGES];
+	void *vaddr;
+	int i;
+
+	for (i = 0; i < MAINT_WINDOW_PAGES; i++)
+		pages[i] = pfn_to_page(pfn + i);
+
+	vaddr = vm_map_ram(pages, MAINT_WINDOW_PAGES, NUMA_NO_NODE);
+	if (!vaddr)
+		return false;
+
+	op(vaddr, MAINT_WINDOW_PAGES * PAGE_SIZE, dir);
+	vm_unmap_ram(vaddr, MAINT_WINDOW_PAGES);
+
+	return true;
+}
+
 static void dma_cache_maint_page(struct page *page, unsigned long offset,
 	size_t size, enum dma_data_direction dir,
 	void (*op)(const void *, size_t, int))
@@ -636,8 +662,9 @@ static void dma_cache_maint_page(struct page *page, unsigned long offset,
 
 	/*
 	 * A single sg entry may refer to multiple physically contiguous
-	 * pages.  But we still need to process highmem pages individually.
-	 * If highmem is not configured then the bulk of this loop gets
+	 * pages. Batch full highmem pages when the caller can sleep, and
+	 * handle partial pages and the fallback one page at a time. If
+	 * highmem is not configured then the bulk of this loop gets
 	 * optimized out.
 	 */
 	do {
@@ -647,6 +674,14 @@ static void dma_cache_maint_page(struct page *page, unsigned long offset,
 		page = pfn_to_page(pfn);
 
 		if (PageHighMem(page)) {
+			if (!offset && len >= MAINT_WINDOW_PAGES * PAGE_SIZE &&
+			    cache_is_vipt_nonaliasing() && preemptible() &&
+			    dma_cache_maint_window(pfn, dir, op)) {
+				pfn += MAINT_WINDOW_PAGES;
+				left -= MAINT_WINDOW_PAGES * PAGE_SIZE;
+				continue;
+			}
+
 			if (len + offset > PAGE_SIZE)
 				len = PAGE_SIZE - offset;
 
