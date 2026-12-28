@@ -354,7 +354,7 @@ static int __fimc_pipeline_s_stream(struct exynos_media_pipeline *ep, bool on)
 	return 0;
 error:
 	fimc_pipeline_s_power(p, !on);
-	for (; i >= 0; i--) {
+	while (i-- > 0) {
 		unsigned int idx = seq[on][i];
 		v4l2_subdev_call(p->subdevs[idx], video, s_stream, !on);
 	}
