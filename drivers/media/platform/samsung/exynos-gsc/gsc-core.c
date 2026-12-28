@@ -587,10 +587,10 @@ int gsc_try_selection(struct gsc_ctx *ctx, struct v4l2_selection *s)
 
 	/* adjust left/top if cropping rectangle is out of bounds */
 	/* Need to add code to algin left value with 2's multiple */
-	if (s->r.left + tmp_w > max_w)
-		s->r.left = max_w - tmp_w;
-	if (s->r.top + tmp_h > max_h)
-		s->r.top = max_h - tmp_h;
+	if (s->r.left + s->r.width > f->f_width)
+		s->r.left = f->f_width - s->r.width;
+	if (s->r.top + s->r.height > f->f_height)
+		s->r.top = f->f_height - s->r.height;
 
 	if ((is_yuv420(f->fmt->color) || is_yuv422(f->fmt->color)) &&
 	    s->r.left & 1)
