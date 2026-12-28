@@ -46,14 +46,20 @@ MODULE_PARM_DESC(debug, "Debug level (0-2)");
 #define S5PCSIS_CTRL_UPDATE_SHADOW	(1 << 16)
 #define S5PCSIS_CTRL_WCLK_EXTCLK	(1 << 8)
 #define S5PCSIS_CTRL_RESET		(1 << 4)
+#define S5PCSIS_CTRL_5420_LANES_MASK	(0x3 << 2)
+#define S5PCSIS_CTRL_5420_LANES(n)	(((n) & 0x3) << 2)
 #define S5PCSIS_CTRL_ENABLE		(1 << 0)
 
 /* D-PHY control */
 #define S5PCSIS_DPHYCTRL		0x04
 #define S5PCSIS_DPHYCTRL_HSS_MASK	(0x1f << 27)
+#define S5PCSIS_DPHYCTRL_5420_HSS_MASK	(0xff << 24)
+#define S5PCSIS_DPHYCTRL_5420_CLK_MASK	(0x3 << 22)
 #define S5PCSIS_DPHYCTRL_ENABLE		(0x1f << 0)
 
 #define S5PCSIS_CONFIG			0x08
+#define S5PCSIS_CFG_5420_START_INT(x)	(((x) & 0x3f) << 20)
+#define S5PCSIS_CFG_5420_START_MASK	(0x3f << 20)
 #define S5PCSIS_CFG_FMT_YCBCR422_8BIT	(0x1e << 2)
 #define S5PCSIS_CFG_FMT_RAW8		(0x2a << 2)
 #define S5PCSIS_CFG_FMT_RAW10		(0x2b << 2)
@@ -62,6 +68,7 @@ MODULE_PARM_DESC(debug, "Debug level (0-2)");
 #define S5PCSIS_CFG_FMT_USER(x)		((0x30 + x - 1) << 2)
 #define S5PCSIS_CFG_FMT_MASK		(0x3f << 2)
 #define S5PCSIS_CFG_NR_LANE_MASK	3
+#define S5PCSIS_CFG_5420_VC_MASK	3
 
 /* Interrupt mask */
 #define S5PCSIS_INTMSK			0x10
@@ -80,6 +87,7 @@ MODULE_PARM_DESC(debug, "Debug level (0-2)");
 #define S5PCSIS_INTMSK_ERR_UNKNOWN	(1 << 0)
 #define S5PCSIS_INTMSK_EXYNOS4_EN_ALL	0xf000103f
 #define S5PCSIS_INTMSK_EXYNOS5_EN_ALL	0xfc00103f
+#define S5PCSIS_INTMSK_EXYNOS5420_EN_ALL 0xf1101117
 
 /* Interrupt source */
 #define S5PCSIS_INTSRC			0x14
@@ -100,6 +108,15 @@ MODULE_PARM_DESC(debug, "Debug level (0-2)");
 #define S5PCSIS_INTSRC_ERR_CRC		(1 << 1)
 #define S5PCSIS_INTSRC_ERR_UNKNOWN	(1 << 0)
 #define S5PCSIS_INTSRC_ERRORS		0xf03f
+
+/* Exynos 5420 per-channel INTSRC bits */
+#define S5PCSIS_5420_INTSRC_FRAME_START	(0xf << 24)
+#define S5PCSIS_5420_INTSRC_FRAME_END	(0xf << 20)
+#define S5PCSIS_5420_INTSRC_ERR_SOT_HS	(0xf << 16)
+#define S5PCSIS_5420_INTSRC_ERR_LOST_FS	(0xf << 12)
+#define S5PCSIS_5420_INTSRC_ERR_LOST_FE	(0xf << 8)
+#define S5PCSIS_5420_INTSRC_ERR_OVER	(0xf << 4)
+#define S5PCSIS_5420_INTSRC_ERRORS	0x000ffff7
 
 /* Pixel resolution */
 #define S5PCSIS_RESOL			0x2c
@@ -159,6 +176,24 @@ static const struct s5pcsis_event s5pcsis_events[] = {
 	{ S5PCSIS_INTSRC_FRAME_START,	"Frame Start" },
 	{ S5PCSIS_INTSRC_FRAME_END,	"Frame End" },
 };
+static const struct s5pcsis_event s5pcsis_5420_events[] = {
+	/* Errors */
+	{ S5PCSIS_5420_INTSRC_ERR_SOT_HS,	"SOT Error" },
+	{ S5PCSIS_5420_INTSRC_ERR_LOST_FS,	"Lost Frame Start Error" },
+	{ S5PCSIS_5420_INTSRC_ERR_LOST_FE,	"Lost Frame End Error" },
+	{ S5PCSIS_5420_INTSRC_ERR_OVER,		"FIFO Overflow Error" },
+	{ S5PCSIS_INTSRC_ERR_ECC,		"ECC Error" },
+	{ S5PCSIS_INTSRC_ERR_CRC,		"CRC Error" },
+	{ S5PCSIS_INTSRC_ERR_UNKNOWN,		"Unknown Error" },
+	/* Non-image data receive events */
+	{ S5PCSIS_INTSRC_EVEN_BEFORE,		"Non-image data before even frame" },
+	{ S5PCSIS_INTSRC_EVEN_AFTER,		"Non-image data after even frame" },
+	{ S5PCSIS_INTSRC_ODD_BEFORE,		"Non-image data before odd frame" },
+	{ S5PCSIS_INTSRC_ODD_AFTER,		"Non-image data after odd frame" },
+	/* Frame start/end */
+	{ S5PCSIS_5420_INTSRC_FRAME_START,	"Frame Start" },
+	{ S5PCSIS_5420_INTSRC_FRAME_END,	"Frame End" },
+};
 #define S5PCSIS_NUM_EVENTS ARRAY_SIZE(s5pcsis_events)
 
 struct csis_pktbuf {
@@ -169,6 +204,8 @@ struct csis_pktbuf {
 struct csis_drvdata {
 	/* Mask of all used interrupts in S5PCSIS_INTMSK register */
 	u32 interrupt_mask;
+	u32 error_mask;
+	bool is_exynos5420;
 };
 
 /**
@@ -208,6 +245,7 @@ struct csis_state {
 	struct regulator_bulk_data supplies[CSIS_NUM_SUPPLIES];
 	struct clk *clock[NUM_CSIS_CLOCKS];
 	int irq;
+	const struct csis_drvdata *drv_data;
 	u32 interrupt_mask;
 	u32 flags;
 
@@ -262,6 +300,18 @@ static const struct csis_pix_format s5pcsis_formats[] = {
 		.fmt_reg = S5PCSIS_CFG_FMT_RAW10,
 		.data_alignment = 24,
 	}, {
+		.code = MEDIA_BUS_FMT_SRGGB10_1X10,
+		.fmt_reg = S5PCSIS_CFG_FMT_RAW10,
+		.data_alignment = 24,
+	}, {
+		.code = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.fmt_reg = S5PCSIS_CFG_FMT_RAW10,
+		.data_alignment = 24,
+	}, {
+		.code = MEDIA_BUS_FMT_SGBRG10_1X10,
+		.fmt_reg = S5PCSIS_CFG_FMT_RAW10,
+		.data_alignment = 24,
+	}, {
 		.code = MEDIA_BUS_FMT_SGRBG12_1X12,
 		.fmt_reg = S5PCSIS_CFG_FMT_RAW12,
 		.data_alignment = 24,
@@ -310,6 +360,12 @@ static void s5pcsis_system_enable(struct csis_state *state, int on)
 	u32 val, mask;
 
 	val = s5pcsis_read(state, S5PCSIS_CTRL);
+	if (state->drv_data->is_exynos5420) {
+		val &= ~S5PCSIS_CTRL_5420_LANES_MASK;
+		val |= S5PCSIS_CTRL_5420_LANES(state->num_lanes - 1);
+		if (on)
+			val |= S5PCSIS_CTRL_WCLK_EXTCLK;
+	}
 	if (on)
 		val |= S5PCSIS_CTRL_ENABLE;
 	else
@@ -337,6 +393,10 @@ static void __s5pcsis_set_format(struct csis_state *state)
 	/* Color format */
 	val = s5pcsis_read(state, S5PCSIS_CONFIG);
 	val = (val & ~S5PCSIS_CFG_FMT_MASK) | state->csis_fmt->fmt_reg;
+	if (state->drv_data->is_exynos5420) {
+		val &= ~S5PCSIS_CFG_5420_START_MASK;
+		val |= S5PCSIS_CFG_5420_START_INT(1);
+	}
 	s5pcsis_write(state, S5PCSIS_CONFIG, val);
 
 	/* Pixel resolution */
@@ -348,7 +408,13 @@ static void s5pcsis_set_hsync_settle(struct csis_state *state, int settle)
 {
 	u32 val = s5pcsis_read(state, S5PCSIS_DPHYCTRL);
 
-	val = (val & ~S5PCSIS_DPHYCTRL_HSS_MASK) | (settle << 27);
+	if (state->drv_data->is_exynos5420) {
+		val &= ~(S5PCSIS_DPHYCTRL_5420_HSS_MASK |
+			 S5PCSIS_DPHYCTRL_5420_CLK_MASK);
+		val |= ((u32)settle & 0xff) << 24;
+	} else {
+		val = (val & ~S5PCSIS_DPHYCTRL_HSS_MASK) | (settle << 27);
+	}
 	s5pcsis_write(state, S5PCSIS_DPHYCTRL, val);
 }
 
@@ -357,7 +423,10 @@ static void s5pcsis_set_params(struct csis_state *state)
 	u32 val;
 
 	val = s5pcsis_read(state, S5PCSIS_CONFIG);
-	val = (val & ~S5PCSIS_CFG_NR_LANE_MASK) | (state->num_lanes - 1);
+	if (state->drv_data->is_exynos5420)
+		val &= ~S5PCSIS_CFG_5420_VC_MASK;
+	else
+		val = (val & ~S5PCSIS_CFG_NR_LANE_MASK) | (state->num_lanes - 1);
 	s5pcsis_write(state, S5PCSIS_CONFIG, val);
 
 	__s5pcsis_set_format(state);
@@ -370,8 +439,12 @@ static void s5pcsis_set_params(struct csis_state *state)
 		val &= ~S5PCSIS_CTRL_ALIGN_32BIT;
 
 	val &= ~S5PCSIS_CTRL_WCLK_EXTCLK;
-	if (state->wclk_ext)
+	if (state->wclk_ext || state->drv_data->is_exynos5420)
 		val |= S5PCSIS_CTRL_WCLK_EXTCLK;
+	if (state->drv_data->is_exynos5420) {
+		val &= ~S5PCSIS_CTRL_5420_LANES_MASK;
+		val |= S5PCSIS_CTRL_5420_LANES(state->num_lanes - 1);
+	}
 	s5pcsis_write(state, S5PCSIS_CTRL, val);
 
 	/* Update the shadow register. */
@@ -695,7 +768,8 @@ static irqreturn_t s5pcsis_irq_handler(int irq, void *dev_id)
 	}
 
 	/* Update the event/error counters */
-	if ((status & S5PCSIS_INTSRC_ERRORS) || debug) {
+	if ((status & state->drv_data->error_mask) ||
+	    state->drv_data->is_exynos5420 || debug) {
 		int i;
 		for (i = 0; i < S5PCSIS_NUM_EVENTS; i++) {
 			if (!(status & state->events[i].mask))
@@ -783,6 +857,7 @@ static int s5pcsis_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	drv_data = of_id->data;
+	state->drv_data = drv_data;
 	state->interrupt_mask = drv_data->interrupt_mask;
 
 	ret = s5pcsis_parse_dt(pdev, state);
@@ -862,7 +937,9 @@ static int s5pcsis_probe(struct platform_device *pdev)
 
 	/* .. and a pointer to the subdev. */
 	platform_set_drvdata(pdev, &state->sd);
-	memcpy(state->events, s5pcsis_events, sizeof(state->events));
+	memcpy(state->events,
+	       drv_data->is_exynos5420 ? s5pcsis_5420_events : s5pcsis_events,
+	       sizeof(state->events));
 
 	pm_runtime_enable(dev);
 	if (!pm_runtime_enabled(dev)) {
@@ -1003,10 +1080,18 @@ static const struct dev_pm_ops s5pcsis_pm_ops = {
 
 static const struct csis_drvdata exynos4_csis_drvdata = {
 	.interrupt_mask = S5PCSIS_INTMSK_EXYNOS4_EN_ALL,
+	.error_mask = S5PCSIS_INTSRC_ERRORS,
 };
 
 static const struct csis_drvdata exynos5_csis_drvdata = {
 	.interrupt_mask = S5PCSIS_INTMSK_EXYNOS5_EN_ALL,
+	.error_mask = S5PCSIS_INTSRC_ERRORS,
+};
+
+static const struct csis_drvdata exynos5420_csis_drvdata = {
+	.interrupt_mask = S5PCSIS_INTMSK_EXYNOS5420_EN_ALL,
+	.error_mask = S5PCSIS_5420_INTSRC_ERRORS,
+	.is_exynos5420 = true,
 };
 
 static const struct of_device_id s5pcsis_of_match[] = {
@@ -1019,6 +1104,9 @@ static const struct of_device_id s5pcsis_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos5250-csis",
 		.data = &exynos5_csis_drvdata,
+	}, {
+		.compatible = "samsung,exynos5420-csis",
+		.data = &exynos5420_csis_drvdata,
 	},
 	{ /* sentinel */ },
 };
