@@ -13,6 +13,11 @@
 #include "panfrost_mmu.h"
 
 #ifdef CONFIG_DEBUG_FS
+static void panfrost_gem_debugfs_bo_init(struct panfrost_gem_object *bo)
+{
+	INIT_LIST_HEAD(&bo->debugfs.node);
+}
+
 static void panfrost_gem_debugfs_bo_add(struct panfrost_device *pfdev,
 					struct panfrost_gem_object *bo)
 {
@@ -36,6 +41,7 @@ static void panfrost_gem_debugfs_bo_rm(struct panfrost_gem_object *bo)
 	mutex_unlock(&pfdev->debugfs.gems_lock);
 }
 #else
+static void panfrost_gem_debugfs_bo_init(struct panfrost_gem_object *bo) {}
 static void panfrost_gem_debugfs_bo_add(struct panfrost_device *pfdev,
 					struct panfrost_gem_object *bo)
 {}
@@ -297,7 +303,7 @@ struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t
 	obj->base.map_wc = !pfdev->coherent;
 	mutex_init(&obj->label.lock);
 
-	panfrost_gem_debugfs_bo_add(pfdev, obj);
+	panfrost_gem_debugfs_bo_init(obj);
 
 	return &obj->base.base;
 }
@@ -305,6 +311,7 @@ struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t
 struct panfrost_gem_object *
 panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 {
+	struct panfrost_device *pfdev = dev->dev_private;
 	struct drm_gem_shmem_object *shmem;
 	struct panfrost_gem_object *bo;
 
@@ -320,6 +327,7 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
 
+	panfrost_gem_debugfs_bo_add(pfdev, bo);
 	return bo;
 }
 
@@ -328,6 +336,7 @@ panfrost_gem_prime_import_sg_table(struct drm_device *dev,
 				   struct dma_buf_attachment *attach,
 				   struct sg_table *sgt)
 {
+	struct panfrost_device *pfdev = dev->dev_private;
 	struct drm_gem_object *obj;
 	struct panfrost_gem_object *bo;
 
@@ -347,6 +356,7 @@ panfrost_gem_prime_import_sg_table(struct drm_device *dev,
 	 * another driver than nothing at all.
 	 */
 	panfrost_gem_internal_set_label(obj, "GEM PRIME buffer");
+	panfrost_gem_debugfs_bo_add(pfdev, bo);
 
 	return obj;
 }
