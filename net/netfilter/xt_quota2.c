@@ -16,7 +16,7 @@
 #include <linux/proc_fs.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
-#include <asm/atomic.h>
+#include <linux/atomic.h>
 #include <net/netlink.h>
 
 #include <linux/netfilter/x_tables.h>
@@ -40,7 +40,7 @@ typedef struct ulog_packet_msg {
 	char prefix[ULOG_PREFIX_LEN];
 	unsigned char mac_len;
 	unsigned char mac[ULOG_MAC_LEN];
-	unsigned char payload[0];
+	unsigned char payload[];
 } ulog_packet_msg_t;
 #endif
 
@@ -111,11 +111,11 @@ static void quota2_log(unsigned int hooknum,
 		__net_timestamp((struct sk_buff *)skb);
 	pm->hook = hooknum;
 	if (prefix != NULL)
-		strlcpy(pm->prefix, prefix, sizeof(pm->prefix));
+		strscpy(pm->prefix, prefix, sizeof(pm->prefix));
 	if (in)
-		strlcpy(pm->indev_name, in->name, sizeof(pm->indev_name));
+		strscpy(pm->indev_name, in->name, sizeof(pm->indev_name));
 	if (out)
-		strlcpy(pm->outdev_name, out->name, sizeof(pm->outdev_name));
+		strscpy(pm->outdev_name, out->name, sizeof(pm->outdev_name));
 
 	NETLINK_CB(log_skb).dst_group = 1;
 	pr_debug("throwing 1 packets to netlink group 1\n");
@@ -134,7 +134,7 @@ static void quota2_log(unsigned int hooknum,
 static ssize_t quota_proc_read(struct file *file, char __user *buf,
 			   size_t size, loff_t *ppos)
 {
-	struct xt_quota_counter *e = PDE_DATA(file_inode(file));
+	struct xt_quota_counter *e = pde_data(file_inode(file));
 	char tmp[24];
 	size_t tmp_size;
 
@@ -147,7 +147,7 @@ static ssize_t quota_proc_read(struct file *file, char __user *buf,
 static ssize_t quota_proc_write(struct file *file, const char __user *input,
                             size_t size, loff_t *ppos)
 {
-	struct xt_quota_counter *e = PDE_DATA(file_inode(file));
+	struct xt_quota_counter *e = pde_data(file_inode(file));
 	char buf[sizeof("18446744073709551616")];
 
 	if (size > sizeof(buf))
@@ -164,10 +164,10 @@ static ssize_t quota_proc_write(struct file *file, const char __user *input,
 	return size;
 }
 
-static const struct file_operations q2_counter_fops = {
-	.read		= quota_proc_read,
-	.write		= quota_proc_write,
-	.llseek		= default_llseek,
+static const struct proc_ops q2_counter_fops = {
+	.proc_read	= quota_proc_read,
+	.proc_write	= quota_proc_write,
+	.proc_lseek	= default_llseek,
 };
 
 static struct xt_quota_counter *
@@ -187,7 +187,7 @@ q2_new_counter(const struct xt_quota_mtinfo2 *q, bool anon)
 	if (!anon) {
 		INIT_LIST_HEAD(&e->list);
 		atomic_set(&e->ref, 1);
-		strlcpy(e->name, q->name, sizeof(e->name));
+		strscpy(e->name, q->name, sizeof(e->name));
 	}
 	return e;
 }
