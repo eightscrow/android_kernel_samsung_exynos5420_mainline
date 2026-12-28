@@ -439,7 +439,8 @@ static int brcmf_pno_config_sched_scans(struct brcmf_if *ifp)
 
 	err = brcmf_fil_iovar_data_set(ifp, "pfn_gscan_cfg", gscan_cfg, gsz);
 
-	if (err < 0)
+	/* Older firmware refuses it and scans with what is set above */
+	if (err < 0 && err != -EBADE)
 		goto clean;
 
 	/* configure random mac */
