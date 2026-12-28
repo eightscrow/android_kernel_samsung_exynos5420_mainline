@@ -838,6 +838,11 @@ static void brcmf_sdiod_freezer_off(struct brcmf_sdio_dev *sdiodev)
 	sdio_claim_host(sdiodev->func1);
 	brcmf_sdio_sleep(sdiodev->bus, false);
 	sdio_release_host(sdiodev->func1);
+	/*
+	 * The data worker does this too, but only once it runs again, and
+	 * the wiphy may send its commands before that.
+	 */
+	brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DATA);
 	atomic_set(&sdiodev->freezer->freezing, 0);
 	complete_all(&sdiodev->freezer->resumed);
 }
@@ -1236,10 +1241,11 @@ static int brcmf_ops_sdio_resume(struct device *dev)
 	bool cap_power_off = !!(func->card->host->caps & MMC_CAP_POWER_OFF_CARD);
 
 	brcmf_dbg(SDIO, "Enter: F%d\n", func->num);
-	if (func->num != 2)
-		return 0;
 
 	if (!sdiodev->wowl_enabled && cap_power_off) {
+		if (func->num != 2)
+			return 0;
+
 		/* bus was powered off and device removed, probe again */
 		ret = brcmf_sdiod_probe(sdiodev);
 		if (ret)
@@ -1247,6 +1253,14 @@ static int brcmf_ops_sdio_resume(struct device *dev)
 		else
 			brcmf_bus_allow_reset_work(bus_if);
 	} else {
+		/*
+		 * The functions resume in parallel and the wiphy waits only
+		 * for its parent, function 1. Its resume sends commands, so
+		 * the bus has to be back by then.
+		 */
+		if (func->num != 1)
+			return 0;
+
 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
 
