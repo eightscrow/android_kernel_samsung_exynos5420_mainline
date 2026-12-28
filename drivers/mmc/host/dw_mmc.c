@@ -878,6 +878,7 @@ static int dw_mci_pre_dma_transfer(struct dw_mci *host,
 {
 	struct scatterlist *sg;
 	unsigned int i, sg_len;
+	unsigned int align_mask = host->data_shift == 3 ? 7 : 3;
 
 	if (data->host_cookie == COOKIE_PRE_MAPPED)
 		return data->sg_len;
@@ -886,15 +887,17 @@ static int dw_mci_pre_dma_transfer(struct dw_mci *host,
 	 * We don't do DMA on "complex" transfers, i.e. with
 	 * non-word-aligned buffers or lengths. Also, we don't bother
 	 * with all the DMA setup overhead for short transfers.
+	 * With a 64-bit data path the IDMAC moves whole 8-byte words: an odd
+	 * 4 bytes stay in the FIFO and the descriptor chain never completes.
 	 */
 	if (data->blocks * data->blksz < DW_MCI_DMA_THRESHOLD)
 		return -EINVAL;
 
-	if (data->blksz & 3)
+	if (data->blksz & align_mask)
 		return -EINVAL;
 
 	for_each_sg(data->sg, sg, data->sg_len, i) {
-		if (sg->offset & 3 || sg->length & 3)
+		if (sg->offset & align_mask || sg->length & align_mask)
 			return -EINVAL;
 	}
 
