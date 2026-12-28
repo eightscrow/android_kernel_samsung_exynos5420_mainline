@@ -669,56 +669,52 @@ static void __sysmmu_enable(struct sysmmu_drvdata *data)
 	clk_disable(data->clk_master);
 }
 
-static void sysmmu_tlb_invalidate_flpdcache(struct sysmmu_drvdata *data,
-					    sysmmu_iova_t iova)
+enum sysmmu_invalidate_scope {
+	SYSMMU_INVALIDATE_WALK,
+	SYSMMU_INVALIDATE_DOMAIN,
+};
+
+static void sysmmu_invalidate(struct sysmmu_drvdata *data,
+			      enum sysmmu_invalidate_scope scope,
+			      sysmmu_iova_t iova)
 {
 	unsigned long flags;
+	bool blocked;
 
 	spin_lock_irqsave(&data->lock, flags);
-	if (data->active && data->version >= MAKE_MMU_VER(3, 3)) {
-		clk_enable(data->clk_master);
-		if (sysmmu_block(data)) {
-			if (data->version >= MAKE_MMU_VER(5, 0))
-				__sysmmu_tlb_invalidate(data);
-			else
-				__sysmmu_tlb_invalidate_entry(data, iova, 1);
-			sysmmu_unblock(data);
-		}
-		clk_disable(data->clk_master);
+	if (!data->active)
+		goto unlock;
+
+	if (scope == SYSMMU_INVALIDATE_WALK && data->version < MAKE_MMU_VER(3, 3))
+		goto unlock;
+
+	clk_enable(data->clk_master);
+
+	/*
+	 * V3 invalidates by VPN without a block, as sysmmu_tlb_invalidate_entry()
+	 * of Linux 3.4. Nothing was mapped at this address before.
+	 */
+	if (scope == SYSMMU_INVALIDATE_WALK && data->version < MAKE_MMU_VER(5, 0)) {
+		__sysmmu_tlb_invalidate_entry(data, iova, 1);
+		goto disable_clock;
 	}
-	spin_unlock_irqrestore(&data->lock, flags);
-}
 
-static void sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
-					sysmmu_iova_t iova, size_t size)
-{
-	unsigned long flags;
+	blocked = sysmmu_block(data);
+	if (!blocked) {
+		if (scope != SYSMMU_INVALIDATE_DOMAIN)
+			goto disable_clock;
 
-	spin_lock_irqsave(&data->lock, flags);
-	if (data->active) {
-		unsigned int num_inv = 1;
-
-		clk_enable(data->clk_master);
-
-		/*
-		 * L2TLB invalidation required
-		 * 4KB page: 1 invalidation
-		 * 64KB page: 16 invalidations
-		 * 1MB page: 64 invalidations
-		 * because it is set-associative TLB
-		 * with 8-way and 64 sets.
-		 * 1MB page can be cached in one of all sets.
-		 * 64KB page can be one of 16 consecutive sets.
-		 */
-		if (MMU_MAJ_VER(data->version) == 2)
-			num_inv = min_t(unsigned int, size / SPAGE_SIZE, 64);
-
-		if (sysmmu_block(data)) {
-			__sysmmu_tlb_invalidate_entry(data, iova, num_inv);
-			sysmmu_unblock(data);
-		}
-		clk_disable(data->clk_master);
+		/* The unmap caller can reuse the backing pages after this flush. */
+		dev_warn_ratelimited(data->sysmmu, "block timeout, flushing unblocked\n");
 	}
+
+	__sysmmu_tlb_invalidate(data);
+	if (blocked)
+		sysmmu_unblock(data);
+
+disable_clock:
+	clk_disable(data->clk_master);
+unlock:
 	spin_unlock_irqrestore(&data->lock, flags);
 }
 
@@ -1128,7 +1124,7 @@ static sysmmu_pte_t *alloc_lv2entry(struct exynos_iommu_domain *domain,
 
 			spin_lock(&domain->lock);
 			list_for_each_entry(data, &domain->clients, domain_node)
-				sysmmu_tlb_invalidate_flpdcache(data, iova);
+				sysmmu_invalidate(data, SYSMMU_INVALIDATE_WALK, iova);
 			spin_unlock(&domain->lock);
 		}
 	}
@@ -1167,7 +1163,7 @@ static int lv1set_section(struct exynos_iommu_domain *domain,
 		 * entry by speculative prefetch of SLPD which has no mapping.
 		 */
 		list_for_each_entry(data, &domain->clients, domain_node)
-			sysmmu_tlb_invalidate_flpdcache(data, iova);
+			sysmmu_invalidate(data, SYSMMU_INVALIDATE_WALK, iova);
 	}
 	spin_unlock(&domain->lock);
 
@@ -1278,18 +1274,22 @@ static int exynos_iommu_map(struct iommu_domain *iommu_domain,
 	return ret;
 }
 
-static void exynos_iommu_tlb_invalidate_entry(struct exynos_iommu_domain *domain,
-					      sysmmu_iova_t iova, size_t size)
+static void exynos_iommu_flush_domain(struct iommu_domain *iommu_domain)
 {
+	struct exynos_iommu_domain *domain = to_exynos_domain(iommu_domain);
 	struct sysmmu_drvdata *data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&domain->lock, flags);
+	guard(spinlock_irqsave)(&domain->lock);
 
 	list_for_each_entry(data, &domain->clients, domain_node)
-		sysmmu_tlb_invalidate_entry(data, iova, size);
+		sysmmu_invalidate(data, SYSMMU_INVALIDATE_DOMAIN, 0);
+}
 
-	spin_unlock_irqrestore(&domain->lock, flags);
+/* Comes once after all pages of an unmap, as in iovmm_unmap() of Linux 3.4 */
+static void exynos_iommu_sync(struct iommu_domain *iommu_domain,
+			      struct iommu_iotlb_gather *gather)
+{
+	exynos_iommu_flush_domain(iommu_domain);
 }
 
 static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
@@ -1359,8 +1359,6 @@ static size_t exynos_iommu_unmap(struct iommu_domain *iommu_domain,
 	domain->lv2entcnt[lv1ent_offset(iova)] += SPAGES_PER_LPAGE;
 done:
 	spin_unlock_irqrestore(&domain->pgtablelock, flags);
-
-	exynos_iommu_tlb_invalidate_entry(domain, iova, size);
 
 	return size;
 err:
@@ -1486,6 +1484,8 @@ static const struct iommu_ops exynos_iommu_ops = {
 		.attach_dev	= exynos_iommu_attach_device,
 		.map_pages	= exynos_iommu_map,
 		.unmap_pages	= exynos_iommu_unmap,
+		.iotlb_sync	= exynos_iommu_sync,
+		.flush_iotlb_all = exynos_iommu_flush_domain,
 		.iova_to_phys	= exynos_iommu_iova_to_phys,
 		.free		= exynos_iommu_domain_free,
 	}
