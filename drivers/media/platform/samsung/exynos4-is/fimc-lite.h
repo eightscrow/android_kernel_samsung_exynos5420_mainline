@@ -71,6 +71,8 @@ struct flite_drvdata {
 
 struct fimc_lite_events {
 	unsigned int data_overflow;
+	unsigned int frame_drop;
+	unsigned int irq_storm;
 };
 
 #define FLITE_MAX_PLANES	1
@@ -136,6 +138,12 @@ struct flite_buffer {
  * @reqbufs_count: the number of buffers requested with REQBUFS ioctl
  * @events: event info
  * @streaming: is streaming in progress?
+ * @irq: FIMC-LITE interrupt number
+ * @irq_disabled: the interrupt was disabled after an interrupt storm
+ * @in_frame: a frame start was handled and its frame end is still due
+ * @frame_error: the FIFO overflowed during this frame
+ * @irq_window: start of the current interrupt rate window, in jiffies
+ * @irq_count: interrupts seen in the current window
  */
 struct fimc_lite {
 	struct platform_device	*pdev;
@@ -169,11 +177,19 @@ struct fimc_lite {
 	struct list_head	active_buf_q;
 	struct vb2_queue	vb_queue;
 	unsigned short		buf_index;
+	u32			slot_mask;
 	unsigned int		frame_count;
 	unsigned int		reqbufs_count;
 
 	struct fimc_lite_events	events;
 	bool			streaming;
+
+	int			irq;
+	bool			irq_disabled;
+	bool			in_frame;
+	bool			frame_error;
+	unsigned long		irq_window;
+	unsigned int		irq_count;
 };
 
 static inline bool fimc_lite_active(struct fimc_lite *fimc)

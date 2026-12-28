@@ -39,9 +39,12 @@ void flite_hw_reset(struct fimc_lite *dev)
 
 void flite_hw_clear_pending_irq(struct fimc_lite *dev)
 {
-	u32 cfg = readl(dev->regs + FLITE_REG_CISTATUS);
-	cfg &= ~FLITE_REG_CISTATUS_IRQ_CAM;
-	writel(cfg, dev->regs + FLITE_REG_CISTATUS);
+	writel(0, dev->regs + FLITE_REG_CISTATUS);
+}
+
+u32 flite_hw_get_status(struct fimc_lite *dev)
+{
+	return readl(dev->regs + FLITE_REG_CISTATUS);
 }
 
 u32 flite_hw_get_interrupt_source(struct fimc_lite *dev)
@@ -80,6 +83,37 @@ void flite_hw_set_interrupt_mask(struct fimc_lite *dev)
 	writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
 }
 
+void flite_hw_disable_interrupts(struct fimc_lite *dev)
+{
+	u32 cfg = readl(dev->regs + FLITE_REG_CIGCTRL);
+
+	cfg |= FLITE_REG_CIGCTRL_IRQ_DISABLE_MASK;
+	writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
+}
+
+/*
+ * The overflow flags of the Y, Cb and Cr FIFOs stay set until they are
+ * cleared through CIWDOFST; writing CISTATUS does not clear them.
+ */
+void flite_hw_clear_overflow(struct fimc_lite *dev, u32 status)
+{
+	u32 clr = 0;
+	u32 cfg;
+
+	if (status & FLITE_REG_CISTATUS_OVFIY)
+		clr |= FLITE_REG_CIWDOFST_CLROVFIY;
+	if (status & FLITE_REG_CISTATUS_OVFICB)
+		clr |= FLITE_REG_CIWDOFST_CLROVFICB;
+	if (status & FLITE_REG_CISTATUS_OVFICR)
+		clr |= FLITE_REG_CIWDOFST_CLROVFICR;
+	if (!clr)
+		return;
+
+	cfg = readl(dev->regs + FLITE_REG_CIWDOFST);
+	writel(cfg | clr, dev->regs + FLITE_REG_CIWDOFST);
+	writel(cfg & ~clr, dev->regs + FLITE_REG_CIWDOFST);
+}
+
 void flite_hw_capture_start(struct fimc_lite *dev)
 {
 	u32 cfg = readl(dev->regs + FLITE_REG_CIIMGCPT);
@@ -108,7 +142,7 @@ void flite_hw_set_test_pattern(struct fimc_lite *dev, bool on)
 	writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
 }
 
-static const u32 src_pixfmt_map[8][3] = {
+static const u32 src_pixfmt_map[11][3] = {
 	{ MEDIA_BUS_FMT_YUYV8_2X8, FLITE_REG_CISRCSIZE_ORDER422_IN_YCBYCR,
 	  FLITE_REG_CIGCTRL_YUV422_1P },
 	{ MEDIA_BUS_FMT_YVYU8_2X8, FLITE_REG_CISRCSIZE_ORDER422_IN_YCRYCB,
@@ -119,6 +153,9 @@ static const u32 src_pixfmt_map[8][3] = {
 	  FLITE_REG_CIGCTRL_YUV422_1P },
 	{ MEDIA_BUS_FMT_SGRBG8_1X8, 0, FLITE_REG_CIGCTRL_RAW8 },
 	{ MEDIA_BUS_FMT_SGRBG10_1X10, 0, FLITE_REG_CIGCTRL_RAW10 },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 0, FLITE_REG_CIGCTRL_RAW10 },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 0, FLITE_REG_CIGCTRL_RAW10 },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 0, FLITE_REG_CIGCTRL_RAW10 },
 	{ MEDIA_BUS_FMT_SGRBG12_1X12, 0, FLITE_REG_CIGCTRL_RAW12 },
 	{ MEDIA_BUS_FMT_JPEG_1X8, 0, FLITE_REG_CIGCTRL_USER(1) },
 };
@@ -282,6 +319,18 @@ void flite_hw_set_dma_buffer(struct fimc_lite *dev, struct flite_buffer *buf)
 	writel(cfg, dev->regs + FLITE_REG_CIFCNTSEQ);
 }
 
+/* Mask every output slot and disable the output DMA; keep the local path. */
+void flite_hw_stop_output_dma(struct fimc_lite *dev)
+{
+	u32 cfg;
+
+	writel(0, dev->regs + FLITE_REG_CIFCNTSEQ);
+
+	cfg = readl(dev->regs + FLITE_REG_CIGCTRL);
+	cfg |= FLITE_REG_CIGCTRL_ODMA_DISABLE;
+	writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
+}
+
 void flite_hw_mask_dma_buffer(struct fimc_lite *dev, u32 index)
 {
 	u32 cfg;
@@ -302,11 +351,13 @@ void flite_hw_set_output_dma(struct fimc_lite *dev, const struct flite_frame *f,
 
 	if (!enable) {
 		cfg |= FLITE_REG_CIGCTRL_ODMA_DISABLE;
+		cfg &= ~FLITE_REG_CIGCTRL_OLOCAL_DISABLE;
 		writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
 		return;
 	}
 
 	cfg &= ~FLITE_REG_CIGCTRL_ODMA_DISABLE;
+	cfg |= FLITE_REG_CIGCTRL_OLOCAL_DISABLE;
 	writel(cfg, dev->regs + FLITE_REG_CIGCTRL);
 
 	flite_hw_set_out_order(dev, f);
@@ -330,10 +381,13 @@ void flite_hw_dump_regs(struct fimc_lite *dev, const char *label)
 		{ 0x20, "CIOCAN" },
 		{ 0x24, "CIOOFF" },
 		{ 0x30, "CIOSA" },
+		{ 0x200, "CIOSAN0" },
 		{ 0x40, "CISTATUS" },
 		{ 0x44, "CISTATUS2" },
+		{ 0x48, "CISTATUS3" },
 		{ 0xf0, "CITHOLD" },
 		{ 0xfc, "CIGENERAL" },
+		{ 0x100, "CIFCNTSEQ" },
 	};
 	u32 i;
 

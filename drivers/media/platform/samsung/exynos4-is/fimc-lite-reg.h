@@ -29,6 +29,7 @@
 /* User defined formats. x = 0...15 */
 #define FLITE_REG_CIGCTRL_USER(x)		((0x30 + x - 1) << 24)
 #define FLITE_REG_CIGCTRL_FMT_MASK		(0x3f << 24)
+#define FLITE_REG_CIGCTRL_OLOCAL_DISABLE	BIT(22)
 #define FLITE_REG_CIGCTRL_SHADOWMASK_DISABLE	BIT(21)
 #define FLITE_REG_CIGCTRL_ODMA_DISABLE		BIT(20)
 #define FLITE_REG_CIGCTRL_SWRST_REQ		BIT(19)
@@ -59,7 +60,7 @@
 /* Camera Window Offset */
 #define FLITE_REG_CIWDOFST			0x10
 #define FLITE_REG_CIWDOFST_WINOFSEN		BIT(31)
-#define FLITE_REG_CIWDOFST_CLROVIY		BIT(31)
+#define FLITE_REG_CIWDOFST_CLROVFIY		BIT(30)
 #define FLITE_REG_CIWDOFST_CLROVFICB		BIT(15)
 #define FLITE_REG_CIWDOFST_CLROVFICR		BIT(14)
 #define FLITE_REG_CIWDOFST_OFST_MASK		((0x1fff << 16) | 0x1fff)
@@ -98,6 +99,7 @@
 #define FLITE_REG_CISTATUS_OVFIY		BIT(10)
 #define FLITE_REG_CISTATUS_OVFICB		BIT(9)
 #define FLITE_REG_CISTATUS_OVFICR		BIT(8)
+#define FLITE_REG_CISTATUS_OVF_MASK		(0x7 << 8)
 #define FLITE_REG_CISTATUS_IRQ_SRC_OVERFLOW	BIT(7)
 #define FLITE_REG_CISTATUS_IRQ_SRC_LASTCAPEND	BIT(6)
 #define FLITE_REG_CISTATUS_IRQ_SRC_FRMSTART	BIT(5)
@@ -109,6 +111,9 @@
 #define FLITE_REG_CISTATUS2			0x44
 #define FLITE_REG_CISTATUS2_LASTCAPEND		BIT(1)
 #define FLITE_REG_CISTATUS2_FRMEND		BIT(0)
+
+/* Camera Status3 */
+#define FLITE_REG_CISTATUS3			0x48
 
 /* Qos Threshold */
 #define FLITE_REG_CITHOLD			0xf0
@@ -128,10 +133,13 @@
 void flite_hw_reset(struct fimc_lite *dev);
 void flite_hw_clear_pending_irq(struct fimc_lite *dev);
 u32 flite_hw_get_interrupt_source(struct fimc_lite *dev);
+u32 flite_hw_get_status(struct fimc_lite *dev);
 void flite_hw_clear_last_capture_end(struct fimc_lite *dev);
 void flite_hw_set_interrupt_mask(struct fimc_lite *dev);
 void flite_hw_capture_start(struct fimc_lite *dev);
 void flite_hw_capture_stop(struct fimc_lite *dev);
+void flite_hw_clear_overflow(struct fimc_lite *dev, u32 status);
+void flite_hw_disable_interrupts(struct fimc_lite *dev);
 void flite_hw_set_camera_bus(struct fimc_lite *dev,
 			     const struct fimc_source_info *s_info);
 void flite_hw_set_window_offset(struct fimc_lite *dev, const struct flite_frame *f);
@@ -144,6 +152,7 @@ void flite_hw_set_test_pattern(struct fimc_lite *dev, bool on);
 void flite_hw_dump_regs(struct fimc_lite *dev, const char *label);
 void flite_hw_set_dma_buffer(struct fimc_lite *dev, struct flite_buffer *buf);
 void flite_hw_mask_dma_buffer(struct fimc_lite *dev, u32 index);
+void flite_hw_stop_output_dma(struct fimc_lite *dev);
 
 static inline void flite_hw_set_dma_buf_mask(struct fimc_lite *dev, u32 mask)
 {

@@ -7,15 +7,18 @@
  */
 #define pr_fmt(fmt) "%s:%d " fmt, __func__, __LINE__
 
+#include <linux/bitops.h>
 #include <linux/bug.h>
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/sizes.h>
 #include <linux/types.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -37,6 +40,11 @@
 
 static int debug;
 module_param(debug, int, 0644);
+
+/* Output slots used in turn, as in the vendor driver of the Exynos 5420 */
+#define FLITE_HW_SLOTS		2
+/* Normal capture raises about two interrupts per frame */
+#define FLITE_IRQ_STORM_LIMIT	1000
 
 static const struct fimc_fmt fimc_lite_formats[] = {
 	{
@@ -88,6 +96,30 @@ static const struct fimc_fmt fimc_lite_formats[] = {
 		.mbus_code	= MEDIA_BUS_FMT_SGRBG10_1X10,
 		.flags		= FMT_FLAGS_RAW_BAYER,
 	}, {
+		.fourcc		= V4L2_PIX_FMT_SRGGB10,
+		.colorspace	= V4L2_COLORSPACE_SRGB,
+		.depth		= { 16 },
+		.color		= FIMC_FMT_RAW10,
+		.memplanes	= 1,
+		.mbus_code	= MEDIA_BUS_FMT_SRGGB10_1X10,
+		.flags		= FMT_FLAGS_RAW_BAYER,
+	}, {
+		.fourcc		= V4L2_PIX_FMT_SBGGR10,
+		.colorspace	= V4L2_COLORSPACE_SRGB,
+		.depth		= { 16 },
+		.color		= FIMC_FMT_RAW10,
+		.memplanes	= 1,
+		.mbus_code	= MEDIA_BUS_FMT_SBGGR10_1X10,
+		.flags		= FMT_FLAGS_RAW_BAYER,
+	}, {
+		.fourcc		= V4L2_PIX_FMT_SGBRG10,
+		.colorspace	= V4L2_COLORSPACE_SRGB,
+		.depth		= { 16 },
+		.color		= FIMC_FMT_RAW10,
+		.memplanes	= 1,
+		.mbus_code	= MEDIA_BUS_FMT_SGBRG10_1X10,
+		.flags		= FMT_FLAGS_RAW_BAYER,
+	}, {
 		.fourcc		= V4L2_PIX_FMT_SGRBG12,
 		.colorspace	= V4L2_COLORSPACE_SRGB,
 		.depth		= { 16 },
@@ -130,10 +162,71 @@ static const struct fimc_fmt *fimc_lite_find_format(const u32 *pixelformat,
 	return def_fmt;
 }
 
+static unsigned int fimc_lite_hw_slots(struct fimc_lite *fimc)
+{
+	return min_t(unsigned int, fimc->dd->max_dma_bufs, FLITE_HW_SLOTS);
+}
+
+/* Must be called with fimc->slock held. */
+static bool fimc_lite_arm_buf(struct fimc_lite *fimc, struct flite_buffer *buf)
+{
+	unsigned int max_slots = fimc_lite_hw_slots(fimc);
+	unsigned int i, slot;
+
+	if (max_slots <= 1) {
+		if (fimc->slot_mask & BIT(0))
+			return false;
+		slot = 0;
+	} else {
+		for (i = 0; i < max_slots; i++) {
+			slot = (fimc->buf_index + i) % max_slots;
+			if (!(fimc->slot_mask & BIT(slot)))
+				break;
+		}
+		if (i == max_slots)
+			return false;
+		fimc->buf_index = (slot + 1) % max_slots;
+	}
+
+	buf->index = slot;
+	fimc->slot_mask |= BIT(slot);
+	flite_hw_set_dma_buffer(fimc, buf);
+	fimc_lite_active_queue_add(fimc, buf);
+	return true;
+}
+
+/* Must be called with fimc->slock held. */
+static void fimc_lite_retire_buf(struct fimc_lite *fimc,
+				 struct flite_buffer *vbuf,
+				 enum vb2_buffer_state state)
+{
+	if (vbuf->index < 32)
+		fimc->slot_mask &= ~BIT(vbuf->index);
+	flite_hw_mask_dma_buffer(fimc, vbuf->index);
+	vb2_buffer_done(&vbuf->vb.vb2_buf, state);
+}
+
+/* Arm pending buffers into free output slots. Call with fimc->slock held. */
+static void fimc_lite_fill_slots(struct fimc_lite *fimc)
+{
+	struct flite_buffer *buf;
+
+	while (hweight32(fimc->slot_mask) < fimc_lite_hw_slots(fimc) &&
+	       !list_empty(&fimc->pending_buf_q)) {
+		buf = fimc_lite_pending_queue_pop(fimc);
+		if (!fimc_lite_arm_buf(fimc, buf)) {
+			list_add(&buf->list, &fimc->pending_buf_q);
+			break;
+		}
+	}
+}
+
 static int fimc_lite_hw_init(struct fimc_lite *fimc, bool isp_output)
 {
 	struct fimc_source_info *si;
+	struct flite_buffer *buf;
 	unsigned long flags;
+	bool irq_off;
 
 	if (fimc->sensor == NULL)
 		return -ENXIO;
@@ -152,14 +245,36 @@ static int fimc_lite_hw_init(struct fimc_lite *fimc, bool isp_output)
 	flite_hw_set_source_format(fimc, &fimc->inp_frame);
 	flite_hw_set_window_offset(fimc, &fimc->inp_frame);
 	flite_hw_set_dma_buf_mask(fimc, 0);
+	fimc->slot_mask = 0;
+
+	fimc->in_frame = false;
+	fimc->irq_window = jiffies;
+	fimc->irq_count = 0;
+
+	/* Re-arm any active buffers first, then fill the free slots */
+	list_for_each_entry(buf, &fimc->active_buf_q, list) {
+		if (buf->index < 32)
+			fimc->slot_mask |= BIT(buf->index);
+		flite_hw_set_dma_buffer(fimc, buf);
+	}
+	fimc_lite_fill_slots(fimc);
+
 	flite_hw_set_output_dma(fimc, &fimc->out_frame, !isp_output);
+	flite_hw_clear_pending_irq(fimc);
+	flite_hw_clear_last_capture_end(fimc);
 	flite_hw_set_interrupt_mask(fimc);
 	flite_hw_set_test_pattern(fimc, fimc->test_pattern->val);
 
 	if (debug > 0)
 		flite_hw_dump_regs(fimc, __func__);
 
+	irq_off = fimc->irq_disabled;
+	fimc->irq_disabled = false;
 	spin_unlock_irqrestore(&fimc->slock, flags);
+
+	/* The status was cleared above; take interrupts again after a storm */
+	if (irq_off)
+		enable_irq(fimc->irq);
 	return 0;
 }
 
@@ -171,7 +286,8 @@ static int fimc_lite_hw_init(struct fimc_lite *fimc, bool isp_output)
  * can be re-spun when the device is being resumed. Also perform FIMC
  * software reset and disable streaming on the whole pipeline if required.
  */
-static int fimc_lite_reinit(struct fimc_lite *fimc, bool suspend)
+static int fimc_lite_reinit_state(struct fimc_lite *fimc, bool suspend,
+				  enum vb2_buffer_state buf_state)
 {
 	struct flite_buffer *buf;
 	unsigned long flags;
@@ -187,11 +303,12 @@ static int fimc_lite_reinit(struct fimc_lite *fimc, bool suspend)
 	else
 		fimc->state &= ~(1 << ST_FLITE_PENDING |
 				 1 << ST_FLITE_SUSPENDED);
+	fimc->slot_mask = 0;
 
 	/* Release unused buffers */
 	while (!suspend && !list_empty(&fimc->pending_buf_q)) {
 		buf = fimc_lite_pending_queue_pop(fimc);
-		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		vb2_buffer_done(&buf->vb.vb2_buf, buf_state);
 	}
 	/* If suspending put unused buffers onto pending queue */
 	while (!list_empty(&fimc->active_buf_q)) {
@@ -199,7 +316,7 @@ static int fimc_lite_reinit(struct fimc_lite *fimc, bool suspend)
 		if (suspend)
 			fimc_lite_pending_queue_add(fimc, buf);
 		else
-			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+			vb2_buffer_done(&buf->vb.vb2_buf, buf_state);
 	}
 
 	spin_unlock_irqrestore(&fimc->slock, flags);
@@ -212,6 +329,11 @@ static int fimc_lite_reinit(struct fimc_lite *fimc, bool suspend)
 	return fimc_pipeline_call(&fimc->ve, set_stream, 0);
 }
 
+static int fimc_lite_reinit(struct fimc_lite *fimc, bool suspend)
+{
+	return fimc_lite_reinit_state(fimc, suspend, VB2_BUF_STATE_ERROR);
+}
+
 static int fimc_lite_stop_capture(struct fimc_lite *fimc, bool suspend)
 {
 	unsigned long flags;
@@ -220,9 +342,24 @@ static int fimc_lite_stop_capture(struct fimc_lite *fimc, bool suspend)
 		return 0;
 
 	spin_lock_irqsave(&fimc->slock, flags);
+	if (debug > 0)
+		flite_hw_dump_regs(fimc, __func__);
 	set_bit(ST_FLITE_OFF, &fimc->state);
+	/*
+	 * Mask the output slots and the DMA before the capture, as the
+	 * vendor driver does, so no late frame lands in a buffer that is
+	 * about to be returned and freed.
+	 */
+	flite_hw_stop_output_dma(fimc);
 	flite_hw_capture_stop(fimc);
 	spin_unlock_irqrestore(&fimc->slock, flags);
+
+	if (fimc->events.frame_drop || fimc->events.data_overflow ||
+	    fimc->events.irq_storm)
+		v4l2_info(&fimc->subdev,
+			  "stream end: frames %u, dropped %u, overflows %u, storms %u\n",
+			  fimc->frame_count, fimc->events.frame_drop,
+			  fimc->events.data_overflow, fimc->events.irq_storm);
 
 	wait_event_timeout(fimc->irq_queue,
 			   !test_bit(ST_FLITE_OFF, &fimc->state),
@@ -240,17 +377,105 @@ static void fimc_lite_config_update(struct fimc_lite *fimc)
 	clear_bit(ST_FLITE_CONFIG, &fimc->state);
 }
 
+/*
+ * A frame start is signalled after the hardware has taken the slot of
+ * that frame, so a slot armed here is used for the next frame.
+ * Must be called with fimc->slock held.
+ */
+static void fimc_lite_frame_start(struct fimc_lite *fimc)
+{
+	fimc->in_frame = true;
+	fimc->frame_error = false;
+	fimc_lite_fill_slots(fimc);
+}
+
+/* Must be called with fimc->slock held. */
+static void fimc_lite_frame_end(struct fimc_lite *fimc)
+{
+	bool hold = fimc_lite_hw_slots(fimc) > 1;
+	struct flite_buffer *vbuf;
+
+	fimc->in_frame = false;
+
+	if (list_empty(&fimc->active_buf_q))
+		return;
+
+	if (hold && list_is_singular(&fimc->active_buf_q)) {
+		/*
+		 * No other slot is armed: keep this buffer in the hardware
+		 * and drop the frame. Returning it would leave the output
+		 * DMA running with every slot masked.
+		 */
+		fimc->frame_count++;
+		fimc->events.frame_drop++;
+		return;
+	}
+
+	vbuf = fimc_lite_active_queue_pop(fimc);
+	vbuf->vb.vb2_buf.timestamp = ktime_get_ns();
+	vbuf->vb.sequence = fimc->frame_count++;
+	fimc_lite_retire_buf(fimc, vbuf, fimc->frame_error ?
+			     VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+
+	/* The other slot takes the next frame, this one the frame after it */
+	if (hold)
+		fimc_lite_fill_slots(fimc);
+}
+
+/*
+ * Stop the capture and the interrupt if the interrupt does not settle,
+ * instead of keeping the CPU that takes it busy for ever.
+ * Must be called with fimc->slock held.
+ */
+static bool fimc_lite_irq_storm(struct fimc_lite *fimc, u32 status)
+{
+	unsigned long now = jiffies;
+
+	if (time_after(now, fimc->irq_window + HZ)) {
+		fimc->irq_window = now;
+		fimc->irq_count = 0;
+	}
+	if (++fimc->irq_count <= FLITE_IRQ_STORM_LIMIT)
+		return false;
+
+	flite_hw_disable_interrupts(fimc);
+	flite_hw_stop_output_dma(fimc);
+	flite_hw_capture_stop(fimc);
+	clear_bit(ST_FLITE_STREAM, &fimc->state);
+	fimc->events.irq_storm++;
+	if (!fimc->irq_disabled) {
+		fimc->irq_disabled = true;
+		disable_irq_nosync(fimc->irq);
+	}
+	vb2_queue_error(&fimc->vb_queue);
+	dev_err(&fimc->pdev->dev,
+		"interrupt storm, status 0x%08x: capture stopped\n", status);
+	return true;
+}
+
 static irqreturn_t flite_irq_handler(int irq, void *priv)
 {
 	struct fimc_lite *fimc = priv;
-	struct flite_buffer *vbuf;
 	unsigned long flags;
-	u32 intsrc;
+	u32 status, intsrc;
+	bool start, end;
 
 	spin_lock_irqsave(&fimc->slock, flags);
 
-	intsrc = flite_hw_get_interrupt_source(fimc);
+	status = flite_hw_get_status(fimc);
+	intsrc = status & FLITE_REG_CISTATUS_IRQ_MASK;
 	flite_hw_clear_pending_irq(fimc);
+	if (status & FLITE_REG_CISTATUS_OVF_MASK)
+		flite_hw_clear_overflow(fimc, status);
+
+	if (fimc_lite_irq_storm(fimc, status))
+		goto unlock;
+
+	v4l2_dbg(2, debug, &fimc->subdev,
+		 "irq: status=0x%08x st2=0x%08x st3=0x%08x seq=0x%08x state=0x%lx\n",
+		 status, readl(fimc->regs + FLITE_REG_CISTATUS2),
+		 readl(fimc->regs + FLITE_REG_CISTATUS3),
+		 readl(fimc->regs + FLITE_REG_CIFCNTSEQ), fimc->state);
 
 	if (test_and_clear_bit(ST_FLITE_OFF, &fimc->state)) {
 		wake_up(&fimc->irq_queue);
@@ -259,7 +484,10 @@ static irqreturn_t flite_irq_handler(int irq, void *priv)
 
 	if (intsrc & FLITE_REG_CISTATUS_IRQ_SRC_OVERFLOW) {
 		clear_bit(ST_FLITE_RUN, &fimc->state);
+		fimc->frame_error = true;
 		fimc->events.data_overflow++;
+		dev_warn_ratelimited(&fimc->pdev->dev,
+				     "FIFO overflow, status 0x%08x\n", status);
 	}
 
 	if (intsrc & FLITE_REG_CISTATUS_IRQ_SRC_LASTCAPEND) {
@@ -271,33 +499,35 @@ static irqreturn_t flite_irq_handler(int irq, void *priv)
 	if (atomic_read(&fimc->out_path) != FIMC_IO_DMA)
 		goto done;
 
-	if ((intsrc & FLITE_REG_CISTATUS_IRQ_SRC_FRMSTART) &&
-	    test_bit(ST_FLITE_RUN, &fimc->state) &&
-	    !list_empty(&fimc->pending_buf_q)) {
-		vbuf = fimc_lite_pending_queue_pop(fimc);
-		flite_hw_set_dma_buffer(fimc, vbuf);
-		fimc_lite_active_queue_add(fimc, vbuf);
-	}
+	start = intsrc & FLITE_REG_CISTATUS_IRQ_SRC_FRMSTART;
+	end = intsrc & FLITE_REG_CISTATUS_IRQ_SRC_FRMEND;
 
-	if ((intsrc & FLITE_REG_CISTATUS_IRQ_SRC_FRMEND) &&
-	    test_bit(ST_FLITE_RUN, &fimc->state) &&
-	    !list_empty(&fimc->active_buf_q)) {
-		vbuf = fimc_lite_active_queue_pop(fimc);
-		vbuf->vb.vb2_buf.timestamp = ktime_get_ns();
-		vbuf->vb.sequence = fimc->frame_count++;
-		flite_hw_mask_dma_buffer(fimc, vbuf->index);
-		vb2_buffer_done(&vbuf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (!test_bit(ST_FLITE_RUN, &fimc->state)) {
+		/* First interrupt or an overflow: track the frame only */
+		if (start != end)
+			fimc->in_frame = start;
+	} else if (start && end && fimc->in_frame) {
+		/* Both pending: the end closes the frame started earlier */
+		fimc_lite_frame_end(fimc);
+		fimc_lite_frame_start(fimc);
+	} else {
+		if (start)
+			fimc_lite_frame_start(fimc);
+		if (end)
+			fimc_lite_frame_end(fimc);
 	}
 
 	if (test_bit(ST_FLITE_CONFIG, &fimc->state))
 		fimc_lite_config_update(fimc);
 
-	if (list_empty(&fimc->pending_buf_q)) {
+	if (list_empty(&fimc->pending_buf_q) &&
+	    list_empty(&fimc->active_buf_q)) {
 		flite_hw_capture_stop(fimc);
 		clear_bit(ST_FLITE_STREAM, &fimc->state);
 	}
 done:
 	set_bit(ST_FLITE_RUN, &fimc->state);
+unlock:
 	spin_unlock_irqrestore(&fimc->slock, flags);
 	return IRQ_HANDLED;
 }
@@ -306,30 +536,43 @@ static int start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct fimc_lite *fimc = q->drv_priv;
 	unsigned long flags;
+	bool start_hw = false;
 	int ret;
 
 	spin_lock_irqsave(&fimc->slock, flags);
 
 	fimc->buf_index = 0;
+	fimc->slot_mask = 0;
 	fimc->frame_count = 0;
+	memset(&fimc->events, 0, sizeof(fimc->events));
 
 	spin_unlock_irqrestore(&fimc->slock, flags);
 
 	ret = fimc_lite_hw_init(fimc, false);
 	if (ret) {
-		fimc_lite_reinit(fimc, false);
+		fimc_lite_reinit_state(fimc, false, VB2_BUF_STATE_QUEUED);
 		return ret;
 	}
 
+	spin_lock_irqsave(&fimc->slock, flags);
 	set_bit(ST_FLITE_PENDING, &fimc->state);
-
 	if (!list_empty(&fimc->active_buf_q) &&
 	    !test_and_set_bit(ST_FLITE_STREAM, &fimc->state)) {
 		flite_hw_capture_start(fimc);
-
-		if (!test_and_set_bit(ST_SENSOR_STREAM, &fimc->state))
-			fimc_pipeline_call(&fimc->ve, set_stream, 1);
+		start_hw = true;
 	}
+	spin_unlock_irqrestore(&fimc->slock, flags);
+
+	if (start_hw && !test_and_set_bit(ST_SENSOR_STREAM, &fimc->state)) {
+		ret = fimc_pipeline_call(&fimc->ve, set_stream, 1);
+		if (ret < 0) {
+			clear_bit(ST_SENSOR_STREAM, &fimc->state);
+			fimc_lite_reinit_state(fimc, false,
+					       VB2_BUF_STATE_QUEUED);
+			return ret;
+		}
+	}
+
 	if (debug > 0)
 		flite_hw_dump_regs(fimc, __func__);
 
@@ -407,32 +650,34 @@ static void buffer_queue(struct vb2_buffer *vb)
 		= container_of(vbuf, struct flite_buffer, vb);
 	struct fimc_lite *fimc = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned long flags;
+	int ret;
 
 	spin_lock_irqsave(&fimc->slock, flags);
 	buf->addr = vb2_dma_contig_plane_dma_addr(vb, 0);
-
-	buf->index = fimc->buf_index++;
-	if (fimc->buf_index >= fimc->reqbufs_count)
-		fimc->buf_index = 0;
-
-	if (!test_bit(ST_FLITE_SUSPENDED, &fimc->state) &&
-	    !test_bit(ST_FLITE_STREAM, &fimc->state) &&
-	    list_empty(&fimc->active_buf_q)) {
-		flite_hw_set_dma_buffer(fimc, buf);
-		fimc_lite_active_queue_add(fimc, buf);
-	} else {
-		fimc_lite_pending_queue_add(fimc, buf);
-	}
+	fimc_lite_pending_queue_add(fimc, buf);
 
 	if (vb2_is_streaming(&fimc->vb_queue) &&
-	    !list_empty(&fimc->pending_buf_q) &&
-	    !test_and_set_bit(ST_FLITE_STREAM, &fimc->state)) {
-		flite_hw_capture_start(fimc);
-		spin_unlock_irqrestore(&fimc->slock, flags);
+	    !test_bit(ST_FLITE_SUSPENDED, &fimc->state) &&
+	    !test_bit(ST_FLITE_STREAM, &fimc->state)) {
+		fimc_lite_fill_slots(fimc);
 
-		if (!test_and_set_bit(ST_SENSOR_STREAM, &fimc->state))
-			fimc_pipeline_call(&fimc->ve, set_stream, 1);
-		return;
+		if (!list_empty(&fimc->active_buf_q) &&
+		    !test_and_set_bit(ST_FLITE_STREAM, &fimc->state)) {
+			flite_hw_capture_start(fimc);
+			spin_unlock_irqrestore(&fimc->slock, flags);
+
+			if (!test_and_set_bit(ST_SENSOR_STREAM, &fimc->state)) {
+				ret = fimc_pipeline_call(&fimc->ve, set_stream, 1);
+				if (ret < 0) {
+					clear_bit(ST_SENSOR_STREAM, &fimc->state);
+					v4l2_err(&fimc->ve.vdev,
+						 "pipeline restart failed: %d\n",
+						 ret);
+					fimc_lite_reinit(fimc, false);
+				}
+			}
+			return;
+		}
 	}
 	spin_unlock_irqrestore(&fimc->slock, flags);
 }
@@ -834,7 +1079,7 @@ static int fimc_lite_streamon(struct file *file, void *priv,
 
 err_p_stop:
 	video_device_pipeline_stop(&fimc->ve.vdev);
-	return 0;
+	return ret;
 }
 
 static int fimc_lite_streamoff(struct file *file, void *priv,
@@ -847,8 +1092,10 @@ static int fimc_lite_streamoff(struct file *file, void *priv,
 	if (ret < 0)
 		return ret;
 
-	video_device_pipeline_stop(&fimc->ve.vdev);
-	fimc->streaming = false;
+	if (fimc->streaming) {
+		video_device_pipeline_stop(&fimc->ve.vdev);
+		fimc->streaming = false;
+	}
 	return 0;
 }
 
@@ -858,7 +1105,8 @@ static int fimc_lite_reqbufs(struct file *file, void *priv,
 	struct fimc_lite *fimc = video_drvdata(file);
 	int ret;
 
-	reqbufs->count = max_t(u32, FLITE_REQ_BUFS_MIN, reqbufs->count);
+	if (reqbufs->count)
+		reqbufs->count = max_t(u32, FLITE_REQ_BUFS_MIN, reqbufs->count);
 	ret = vb2_ioctl_reqbufs(file, priv, reqbufs);
 	if (!ret)
 		fimc->reqbufs_count = reqbufs->count;
@@ -1197,7 +1445,7 @@ static int fimc_lite_subdev_s_stream(struct v4l2_subdev *sd, int on)
 	fimc->sensor = fimc_find_remote_sensor(&sd->entity);
 
 	if (atomic_read(&fimc->out_path) != FIMC_IO_ISP)
-		return -ENOIOCTLCMD;
+		return 0;
 
 	mutex_lock(&fimc->lock);
 	if (on) {
@@ -1261,7 +1509,7 @@ static int fimc_lite_subdev_registered(struct v4l2_subdev *sd)
 
 	memset(q, 0, sizeof(*q));
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	q->io_modes = VB2_MMAP | VB2_USERPTR;
+	q->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
 	q->ops = &fimc_lite_qops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->buf_struct_size = sizeof(struct flite_buffer);
@@ -1485,6 +1733,7 @@ static int fimc_lite_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	fimc->irq = irq;
 	ret = devm_request_irq(dev, irq, flite_irq_handler,
 			       0, dev_name(dev), fimc);
 	if (ret) {
