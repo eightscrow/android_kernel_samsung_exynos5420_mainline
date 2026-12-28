@@ -974,8 +974,32 @@ static int max77693_muic_chg_handler(struct max77693_muic_info *info)
 		}
 		break;
 	case MAX77693_CHARGER_TYPE_DOWNSTREAM_PORT:
+		ret = max77693_muic_set_path(info, info->path_usb,
+					    attached);
+		if (ret < 0)
+			return ret;
+
+		if (info->safeout_for_usb) {
+			ret = regmap_update_bits(info->max77693->regmap,
+				MAX77693_CHG_REG_SAFEOUT_CTRL,
+				SAFEOUT_CTRL_ENSAFEOUT1_MASK,
+				attached << SAFEOUT_CTRL_ENSAFEOUT1_SHIFT);
+			if (ret < 0)
+				return ret;
+		}
+
+		extcon_set_state_sync(info->edev, EXTCON_USB,
+					attached);
 		extcon_set_state_sync(info->edev, EXTCON_CHG_USB_CDP,
 					attached);
+
+		if (info->role_sw) {
+			if (attached)
+				role_val = USB_ROLE_DEVICE;
+			else
+				role_val = USB_ROLE_NONE;
+			usb_role_switch_set_role(info->role_sw, role_val);
+		}
 		break;
 	case MAX77693_CHARGER_TYPE_APPLE_500MA:
 		extcon_set_state_sync(info->edev, EXTCON_CHG_USB_SLOW,
