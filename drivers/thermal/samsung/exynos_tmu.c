@@ -1145,6 +1145,8 @@ static int exynos_tmu_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 
 	exynos_tmu_initialize(pdev);
+	/* the critical threshold and its enable bit are lost in sleep */
+	exynos_thermal_zone_configure(pdev);
 	exynos_tmu_control(pdev, true);
 
 	return 0;
