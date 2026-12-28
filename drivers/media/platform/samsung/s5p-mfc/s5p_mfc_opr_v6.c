@@ -27,6 +27,7 @@
 #include "s5p_mfc_intr.h"
 #include "s5p_mfc_pm.h"
 #include "s5p_mfc_debug.h"
+#include "s5p_mfc_dec.h"
 #include "s5p_mfc_opr.h"
 #include "s5p_mfc_opr_v6.h"
 
@@ -632,6 +633,8 @@ static unsigned int s5p_mfc_dec_frame_options(struct s5p_mfc_ctx *ctx)
 	}
 	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV12MT_16X16)
 		reg |= (0x1 << S5P_FIMV_D_OPT_TILE_MODE_SHIFT_V6);
+	if (ctx->dynamic_dpb)
+		reg |= 0x1 << S5P_FIMV_D_OPT_DYNAMIC_DPB_SHIFT_V7;
 
 	return reg;
 }
@@ -692,7 +695,8 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 	mfc_debug(2, "Frame size: %d ch: %d mv: %d\n",
 			frame_size, frame_size_ch, frame_size_mv);
 
-	for (i = 0; i < ctx->total_dpb_count; i++) {
+	/* With dynamic DPB every buffer comes with the frame it is for */
+	for (i = 0; !ctx->dynamic_dpb && i < ctx->total_dpb_count; i++) {
 		/* Bank2 */
 		mfc_debug(2, "Luma %d: %zx\n", i,
 					ctx->dst_bufs[i].cookie.raw.luma);
@@ -1856,6 +1860,47 @@ static inline void s5p_mfc_set_flush(struct s5p_mfc_ctx *ctx, int flush)
 	}
 }
 
+/*
+ * Choose the buffer for the next frame. The registers are shared by all
+ * contexts, so the sizes are written again as well.
+ */
+static int s5p_mfc_set_dynamic_dpb_v6(struct s5p_mfc_ctx *ctx)
+{
+	const struct s5p_mfc_regs *mfc_regs = ctx->dev->mfc_regs;
+	unsigned long unused = ctx->dpb_queued & ~ctx->dpb_used;
+	struct s5p_mfc_buf *buf;
+	unsigned int index;
+
+	if (!ctx->dynamic_dpb)
+		return 0;
+	if (!unused && s5p_mfc_dec_display_only(ctx))
+		unused = ctx->dpb_queued;
+	if (unused) {
+		index = __ffs(unused);
+		buf = &ctx->dst_bufs[index];
+	} else if (s5p_mfc_dec_display_only(ctx)) {
+		buf = list_first_entry(&ctx->ref_queue, struct s5p_mfc_buf,
+				       list);
+		index = buf->b->vb2_buf.index;
+	} else {
+		return -EAGAIN;
+	}
+
+	/* the last run may have left its buffer unused */
+	ctx->dec_dst_flag &= ~ctx->dpb_queued;
+	buf->flags |= MFC_BUF_FLAG_USED;
+	ctx->dpb_next = BIT(index);
+	set_bit(index, &ctx->dec_dst_flag);
+
+	writel(buf->cookie.raw.luma, mfc_regs->d_first_plane_dpb + index * 4);
+	writel(buf->cookie.raw.chroma,
+	       mfc_regs->d_second_plane_dpb + index * 4);
+	writel(ctx->luma_size, mfc_regs->d_first_plane_dpb_size);
+	writel(ctx->chroma_size, mfc_regs->d_second_plane_dpb_size);
+
+	return 0;
+}
+
 /* Decode a single frame */
 static int s5p_mfc_decode_one_frame_v6(struct s5p_mfc_ctx *ctx,
 			enum s5p_mfc_decode_arg last_frame)
@@ -1863,6 +1908,10 @@ static int s5p_mfc_decode_one_frame_v6(struct s5p_mfc_ctx *ctx,
 	struct s5p_mfc_dev *dev = ctx->dev;
 	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
 
+	if (ctx->dynamic_dpb) {
+		writel(ctx->dpb_next, mfc_regs->d_dynamic_dpb_flag_lower);
+		writel(0, mfc_regs->d_dynamic_dpb_flag_upper);
+	}
 	writel(ctx->dec_dst_flag, mfc_regs->d_available_dpb_flag_lower);
 	writel(ctx->slice_interface & 0x1, mfc_regs->d_slice_if_enable);
 
@@ -1974,13 +2023,18 @@ static int s5p_mfc_encode_one_frame_v6(struct s5p_mfc_ctx *ctx)
 	return 0;
 }
 
-static inline void s5p_mfc_run_dec_last_frames(struct s5p_mfc_ctx *ctx)
+static inline int s5p_mfc_run_dec_last_frames(struct s5p_mfc_ctx *ctx)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
+	int ret;
+
+	ret = s5p_mfc_set_dynamic_dpb_v6(ctx);
+	if (ret)
+		return ret;
 
 	s5p_mfc_set_dec_stream_buffer_v6(ctx, 0, 0, 0);
 	dev->curr_ctx = ctx->num;
-	s5p_mfc_decode_one_frame_v6(ctx, MFC_DEC_LAST_FRAME);
+	return s5p_mfc_decode_one_frame_v6(ctx, MFC_DEC_LAST_FRAME);
 }
 
 static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
@@ -1988,6 +2042,7 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
 	struct s5p_mfc_dev *dev = ctx->dev;
 	struct s5p_mfc_buf *temp_vb;
 	int last_frame = 0;
+	int ret;
 
 	if (ctx->state == MFCINST_FINISHING) {
 		last_frame = MFC_DEC_LAST_FRAME;
@@ -2003,6 +2058,9 @@ static inline int s5p_mfc_run_dec_frame(struct s5p_mfc_ctx *ctx)
 		mfc_debug(2, "No src buffers.\n");
 		return -EAGAIN;
 	}
+	ret = s5p_mfc_set_dynamic_dpb_v6(ctx);
+	if (ret)
+		return ret;
 	/* Get the next source buffer */
 	temp_vb = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
 	temp_vb->flags |= MFC_BUF_FLAG_USED;
@@ -2205,7 +2263,7 @@ static void s5p_mfc_try_run_v6(struct s5p_mfc_dev *dev)
 	if (ctx->type == MFCINST_DECODER) {
 		switch (ctx->state) {
 		case MFCINST_FINISHING:
-			s5p_mfc_run_dec_last_frames(ctx);
+			ret = s5p_mfc_run_dec_last_frames(ctx);
 			break;
 		case MFCINST_RUNNING:
 			ret = s5p_mfc_run_dec_frame(ctx);
@@ -2228,10 +2286,10 @@ static void s5p_mfc_try_run_v6(struct s5p_mfc_dev *dev)
 			s5p_mfc_set_flush(ctx, ctx->dpb_flush_flag);
 			break;
 		case MFCINST_RES_CHANGE_INIT:
-			s5p_mfc_run_dec_last_frames(ctx);
+			ret = s5p_mfc_run_dec_last_frames(ctx);
 			break;
 		case MFCINST_RES_CHANGE_FLUSH:
-			s5p_mfc_run_dec_last_frames(ctx);
+			ret = s5p_mfc_run_dec_last_frames(ctx);
 			break;
 		case MFCINST_RES_CHANGE_END:
 			mfc_debug(2, "Finished remaining frames after resolution change.\n");
@@ -2593,6 +2651,10 @@ const struct s5p_mfc_regs *s5p_mfc_init_regs_v6_plus(struct s5p_mfc_dev *dev)
 		goto done;
 
 	/* Initialize registers used in MFC v7+ */
+	R(d_dynamic_dpb_flag_upper, S5P_FIMV_D_DYNAMIC_DPB_FLAG_UPPER_V7);
+	R(d_dynamic_dpb_flag_lower, S5P_FIMV_D_DYNAMIC_DPB_FLAG_LOWER_V7);
+	R(d_used_dpb_flag_upper, S5P_FIMV_D_USED_DPB_FLAG_UPPER_V7);
+	R(d_used_dpb_flag_lower, S5P_FIMV_D_USED_DPB_FLAG_LOWER_V7);
 	R(e_source_first_plane_addr, S5P_FIMV_E_SOURCE_FIRST_ADDR_V7);
 	R(e_source_second_plane_addr, S5P_FIMV_E_SOURCE_SECOND_ADDR_V7);
 	R(e_source_third_plane_addr, S5P_FIMV_E_SOURCE_THIRD_ADDR_V7);

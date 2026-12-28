@@ -299,6 +299,7 @@ struct s5p_mfc_priv_buf {
  * @mfc_cmds:		cmd structure holding HW commands function pointers
  * @mfc_regs:		structure holding MFC registers
  * @fw_ver:		loaded firmware sub-version
+ * @fw_date:		date of the loaded firmware, 0xyymmdd
  * @fw_get_done:	flag set when request_firmware() is complete and
  *			copied into fw_buf
  * @risc_on:		flag indicates RISC is on or off
@@ -347,6 +348,7 @@ struct s5p_mfc_dev {
 	const struct s5p_mfc_hw_cmds *mfc_cmds;
 	const struct s5p_mfc_regs *mfc_regs;
 	enum s5p_mfc_fw_ver fw_ver;
+	u32 fw_date;
 	bool fw_get_done;
 	bool risc_on; /* indicates if RISC is on or off */
 };
@@ -603,6 +605,10 @@ struct s5p_mfc_raw_info {
  * @dst_bufs_cnt:	number of allocated destination buffers
  * @sequence:		counter for the sequence number for v4l2
  * @dec_dst_flag:	flags for buffers queued in the hardware
+ * @dynamic_dpb:	the firmware gets one decoder buffer with each frame
+ * @dpb_queued:		dynamic DPB: flags for the buffers in dst_queue
+ * @dpb_next:		dynamic DPB: flag of the buffer of the current run
+ * @dpb_used:		dynamic DPB: flags for buffers the firmware still uses
  * @dec_src_buf_size:	size of the buffer for source buffers in decoding
  * @codec_mode:		number of codec mode used by MFC hw
  * @slice_interface:	slice interface flag
@@ -625,7 +631,8 @@ struct s5p_mfc_raw_info {
  * @chroma_dpb_size:	dpb buffer size for chroma
  * @me_buffer_size:	size of the motion estimation buffer
  * @tmv_buffer_size:	size of temporal predictor motion vector buffer
- * @ref_queue:		list of the reference buffers for encoding
+ * @ref_queue:		list of the reference buffers for encoding, or of the
+ *			decoded buffers that wait for display with dynamic DPB
  * @force_frame_type:	encoder's frame type forcing control
  * @ref_queue_cnt:	number of the buffers in the reference list
  * @slice_size:		slice size
@@ -697,6 +704,10 @@ struct s5p_mfc_ctx {
 
 	unsigned int sequence;
 	unsigned long dec_dst_flag;
+	bool dynamic_dpb;
+	unsigned long dpb_queued;
+	unsigned long dpb_next;
+	unsigned long dpb_used;
 	size_t dec_src_buf_size;
 
 	/* Control values */
@@ -812,6 +823,8 @@ void s5p_mfc_clean_plane(struct vb2_buffer *vb, unsigned int plane,
 #define IS_MFCV6_PLUS(dev)	((dev)->variant->version >= 0x60)
 #define IS_MFCV7_PLUS(dev)	((dev)->variant->version >= 0x70)
 #define IS_MFCV8_PLUS(dev)	((dev)->variant->version >= 0x80)
+#define HAS_DYNAMIC_DPB(dev)	(IS_MFCV7_PLUS(dev) && !IS_MFCV8_PLUS(dev) && \
+				 (dev)->fw_date >= 0x131108)
 #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
 #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
 #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))

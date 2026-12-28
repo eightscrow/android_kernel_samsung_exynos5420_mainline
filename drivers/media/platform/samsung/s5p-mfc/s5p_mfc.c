@@ -213,6 +213,7 @@ static void s5p_mfc_watchdog_worker(struct work_struct *work)
 		if (!ctx)
 			continue;
 		ctx->state = MFCINST_ERROR;
+		s5p_mfc_dec_drop_refs(ctx);
 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
 		s5p_mfc_cleanup_queue(&ctx->src_queue, &ctx->vq_src);
 		clear_work_bit(ctx);
@@ -252,6 +253,7 @@ static void s5p_mfc_handle_frame_all_extracted(struct s5p_mfc_ctx *ctx)
 
 	ctx->state = MFCINST_FINISHED;
 	ctx->sequence++;
+	s5p_mfc_dec_drop_refs(ctx);
 	while (!list_empty(&ctx->dst_queue)) {
 		dst_buf = list_entry(ctx->dst_queue.next,
 				     struct s5p_mfc_buf, list);
@@ -278,9 +280,55 @@ static void s5p_mfc_handle_frame_all_extracted(struct s5p_mfc_ctx *ctx)
 	}
 }
 
+/* The firmware wrote a frame to a buffer, which now waits for its display */
+static void s5p_mfc_handle_dynamic_decoded(struct s5p_mfc_ctx *ctx)
+{
+	struct s5p_mfc_dev *dev = ctx->dev;
+	u32 dec_y_addr = s5p_mfc_hw_call(dev->mfc_ops, get_dec_y_adr, dev);
+	struct s5p_mfc_buf *buf;
+
+	list_for_each_entry(buf, &ctx->dst_queue, list) {
+		unsigned int index = buf->b->vb2_buf.index;
+
+		if (!(buf->flags & MFC_BUF_FLAG_USED) ||
+		    (u32)buf->cookie.raw.luma != dec_y_addr)
+			continue;
+
+		list_move_tail(&buf->list, &ctx->ref_queue);
+		ctx->dst_queue_cnt--;
+		ctx->ref_queue_cnt++;
+		ctx->dpb_queued &= ~BIT(index);
+		ctx->dpb_used |= BIT(index);
+		break;
+	}
+}
+
+/* Queue the buffers again that the firmware released without a display */
+static void s5p_mfc_handle_dynamic_released(struct s5p_mfc_ctx *ctx,
+					    unsigned long released)
+{
+	struct s5p_mfc_buf *buf, *tmp;
+
+	list_for_each_entry_safe(buf, tmp, &ctx->ref_queue, list) {
+		unsigned int index = buf->b->vb2_buf.index;
+
+		if (!(released & BIT(index)))
+			continue;
+
+		list_move_tail(&buf->list, &ctx->dst_queue);
+		ctx->ref_queue_cnt--;
+		ctx->dst_queue_cnt++;
+		buf->flags &= ~MFC_BUF_FLAG_USED;
+		clear_bit(index, &ctx->dec_dst_flag);
+		ctx->dpb_queued |= BIT(index);
+	}
+}
+
 static void s5p_mfc_handle_frame_copy_time(struct s5p_mfc_ctx *ctx)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
+	struct list_head *queue = ctx->dynamic_dpb ? &ctx->ref_queue :
+						     &ctx->dst_queue;
 	struct s5p_mfc_buf *dst_buf, *src_buf;
 	u32 dec_y_addr;
 	unsigned int frame_type;
@@ -296,7 +344,7 @@ static void s5p_mfc_handle_frame_copy_time(struct s5p_mfc_ctx *ctx)
 	 * appropriate flags.
 	 */
 	src_buf = list_entry(ctx->src_queue.next, struct s5p_mfc_buf, list);
-	list_for_each_entry(dst_buf, &ctx->dst_queue, list) {
+	list_for_each_entry(dst_buf, queue, list) {
 		u32 addr = (u32)vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0);
 
 		if (addr == dec_y_addr) {
@@ -337,7 +385,10 @@ static void s5p_mfc_handle_frame_copy_time(struct s5p_mfc_ctx *ctx)
 static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 {
 	struct s5p_mfc_dev *dev = ctx->dev;
+	struct list_head *queue = ctx->dynamic_dpb ? &ctx->ref_queue :
+						     &ctx->dst_queue;
 	struct s5p_mfc_buf  *dst_buf;
+	unsigned long released = 0;
 	u32 dspl_y_addr;
 	const struct s5p_mfc_raw_info *raw = &ctx->raw_buf;
 	unsigned int frame_type, i;
@@ -358,17 +409,25 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 		return;
 	}
 	ctx->sequence++;
+	if (ctx->dynamic_dpb) {
+		released = ctx->dpb_used;
+		ctx->dpb_used = readl(dev->mfc_regs->d_used_dpb_flag_lower);
+		released &= ~ctx->dpb_used;
+	}
 	/*
 	 * The MFC returns address of the buffer, now we have to
 	 * check which vb2_buffer does it correspond to
 	 */
-	list_for_each_entry(dst_buf, &ctx->dst_queue, list) {
+	list_for_each_entry(dst_buf, queue, list) {
 		u32 addr = (u32)vb2_dma_contig_plane_dma_addr(&dst_buf->b->vb2_buf, 0);
 
 		/* Check if this is the buffer we're looking for */
 		if (addr == dspl_y_addr) {
 			list_del(&dst_buf->list);
-			ctx->dst_queue_cnt--;
+			if (ctx->dynamic_dpb)
+				ctx->ref_queue_cnt--;
+			else
+				ctx->dst_queue_cnt--;
 			dst_buf->b->sequence = ctx->sequence;
 			if (s5p_mfc_hw_call(dev->mfc_ops,
 					get_pic_type_top, ctx) ==
@@ -390,6 +449,7 @@ static void s5p_mfc_handle_frame_new(struct s5p_mfc_ctx *ctx, unsigned int err)
 			break;
 		}
 	}
+	s5p_mfc_handle_dynamic_released(ctx, released);
 }
 
 /* The client reads the format of the CAPTURE queue after this event */
@@ -411,7 +471,9 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 	unsigned int dst_frame_status;
 	unsigned int dec_frame_status;
 	struct s5p_mfc_buf *src_buf;
+	unsigned int ref_queue_cnt = ctx->ref_queue_cnt;
 	unsigned int res_change;
+	bool stuck = false;
 
 	dst_frame_status = s5p_mfc_hw_call(dev->mfc_ops, get_dspl_status, dev)
 				& S5P_FIMV_DEC_STATUS_DECODING_STATUS_MASK;
@@ -447,6 +509,11 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 		}
 	}
 
+	if (ctx->dynamic_dpb &&
+	    (dst_frame_status == S5P_FIMV_DEC_STATUS_DECODING_ONLY ||
+	     dst_frame_status == S5P_FIMV_DEC_STATUS_DECODING_DISPLAY))
+		s5p_mfc_handle_dynamic_decoded(ctx);
+
 	if (dec_frame_status == S5P_FIMV_DEC_STATUS_DECODING_DISPLAY)
 		s5p_mfc_handle_frame_copy_time(ctx);
 
@@ -454,12 +521,15 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 	if (dst_frame_status == S5P_FIMV_DEC_STATUS_DISPLAY_ONLY ||
 	    dst_frame_status == S5P_FIMV_DEC_STATUS_DECODING_DISPLAY) {
 		s5p_mfc_handle_frame_new(ctx, err);
+		/* The same run again would return nothing again */
+		stuck = ctx->dynamic_dpb && ctx->state == MFCINST_RUNNING &&
+			ctx->ref_queue_cnt == ref_queue_cnt;
 	} else {
 		mfc_debug(2, "No frame decode\n");
 	}
 	/* Mark source buffer as complete */
-	if (dst_frame_status != S5P_FIMV_DEC_STATUS_DISPLAY_ONLY
-		&& !list_empty(&ctx->src_queue)) {
+	if ((dst_frame_status != S5P_FIMV_DEC_STATUS_DISPLAY_ONLY || stuck) &&
+	    !list_empty(&ctx->src_queue)) {
 		src_buf = list_entry(ctx->src_queue.next, struct s5p_mfc_buf,
 								list);
 		ctx->consumed_stream += s5p_mfc_hw_call(dev->mfc_ops,
@@ -522,6 +592,7 @@ static void s5p_mfc_handle_error(struct s5p_mfc_dev *dev,
 			clear_work_bit(ctx);
 			ctx->state = MFCINST_ERROR;
 			/* Mark all dst buffers as having an error */
+			s5p_mfc_dec_drop_refs(ctx);
 			s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
 			/* Mark all src buffers as having an error */
 			s5p_mfc_cleanup_queue(&ctx->src_queue, &ctx->vq_src);
@@ -874,6 +945,7 @@ static int s5p_mfc_open(struct file *file)
 	if (vdev == dev->vfd_dec) {
 		ctx->type = MFCINST_DECODER;
 		ctx->c_ops = get_dec_codec_ops();
+		INIT_LIST_HEAD(&ctx->ref_queue);
 		s5p_mfc_dec_init(ctx);
 		/* Setup ctrl handler */
 		ret = s5p_mfc_dec_ctrls_setup(ctx);

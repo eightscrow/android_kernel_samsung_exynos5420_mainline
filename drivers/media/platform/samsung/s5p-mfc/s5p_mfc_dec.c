@@ -264,6 +264,53 @@ static struct mfc_control controls[] = {
 
 #define NUM_CTRLS ARRAY_SIZE(controls)
 
+/*
+ * Does the next run only return frames? Then it may get a buffer that is still
+ * a reference. The end of a stream is such a run. H.264 firmware also keeps up
+ * to 16 decoded frames back and refers to older ones, so all buffers can be
+ * references. Given one of them, it returns a frame and decodes nothing. Do
+ * that only when it has the number of buffers it asked for, or the frames
+ * would leave too early.
+ */
+bool s5p_mfc_dec_display_only(struct s5p_mfc_ctx *ctx)
+{
+	unsigned int count = ctx->dst_queue_cnt + ctx->ref_queue_cnt;
+
+	switch (ctx->state) {
+	case MFCINST_FINISHING:
+	case MFCINST_RES_CHANGE_INIT:
+	case MFCINST_RES_CHANGE_FLUSH:
+		return count;
+	default:
+		return (ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
+			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
+		       ctx->ref_queue_cnt && count >= ctx->pb_count;
+	}
+}
+
+/* Can the next frame be decoded with the buffers that are queued? */
+bool s5p_mfc_dec_has_dst(struct s5p_mfc_ctx *ctx)
+{
+	if (ctx->dynamic_dpb)
+		return (ctx->dpb_queued & ~ctx->dpb_used) ||
+		       s5p_mfc_dec_display_only(ctx);
+
+	return ctx->dst_queue_cnt >= ctx->pb_count;
+}
+
+/* Put the decoded buffers back before all of dst_queue is given away */
+void s5p_mfc_dec_drop_refs(struct s5p_mfc_ctx *ctx)
+{
+	if (!ctx->dynamic_dpb)
+		return;
+
+	list_splice_init(&ctx->ref_queue, &ctx->dst_queue);
+	ctx->dst_queue_cnt += ctx->ref_queue_cnt;
+	ctx->ref_queue_cnt = 0;
+	ctx->dpb_queued = 0;
+	ctx->dpb_used = 0;
+}
+
 /* Check whether a context should be run on hardware */
 int s5p_mfc_dec_ctx_ready(struct s5p_mfc_ctx *ctx)
 {
@@ -273,11 +320,11 @@ int s5p_mfc_dec_ctx_ready(struct s5p_mfc_ctx *ctx)
 	/* Context is to decode a frame */
 	if (ctx->src_queue_cnt >= 1 &&
 	    ctx->state == MFCINST_RUNNING &&
-	    ctx->dst_queue_cnt >= ctx->pb_count)
+	    s5p_mfc_dec_has_dst(ctx))
 		return 1;
 	/* Context is to return last frame */
 	if (ctx->state == MFCINST_FINISHING &&
-	    ctx->dst_queue_cnt >= ctx->pb_count)
+	    s5p_mfc_dec_has_dst(ctx))
 		return 1;
 	/* Context is to set buffers */
 	if (ctx->src_queue_cnt >= 1 &&
@@ -287,7 +334,7 @@ int s5p_mfc_dec_ctx_ready(struct s5p_mfc_ctx *ctx)
 	/* Resolution change */
 	if ((ctx->state == MFCINST_RES_CHANGE_INIT ||
 		ctx->state == MFCINST_RES_CHANGE_FLUSH) &&
-		ctx->dst_queue_cnt >= ctx->pb_count)
+		s5p_mfc_dec_has_dst(ctx))
 		return 1;
 	if (ctx->state == MFCINST_RES_CHANGE_END &&
 		ctx->src_queue_cnt >= 1)
@@ -577,6 +624,8 @@ static void s5p_mfc_clear_dpb(struct s5p_mfc_ctx *ctx)
 {
 	memset(ctx->dst_bufs, 0, sizeof(ctx->dst_bufs));
 	ctx->dst_bufs_cnt = 0;
+	ctx->dpb_queued = 0;
+	ctx->dpb_used = 0;
 }
 
 static int reqbufs_capture(struct s5p_mfc_dev *dev, struct s5p_mfc_ctx *ctx,
@@ -1026,6 +1075,8 @@ static int s5p_mfc_queue_setup(struct vb2_queue *vq,
 	} else if (ctx->state == MFCINST_HEAD_PARSED &&
 		   vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		*plane_count = raw->num_planes;
+		ctx->dynamic_dpb = HAS_DYNAMIC_DPB(dev) &&
+				   vq->memory == VB2_MEMORY_DMABUF;
 
 		/* Setup buffer count */
 		if (*buf_count < ctx->pb_count)
@@ -1066,6 +1117,7 @@ static int s5p_mfc_init_dpb(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb)
 	struct s5p_mfc_buf *dpb = &ctx->dst_bufs[vb->index];
 	bool imported = vb->vb2_queue->memory == VB2_MEMORY_DMABUF;
 	bool initialized = ctx->capture_state == QUEUE_BUFS_MMAPED;
+	bool fixed = initialized;
 	const struct s5p_mfc_raw_info *raw = &ctx->raw_buf;
 	unsigned int planes = raw->num_planes;
 	dma_addr_t address[3] = {};
@@ -1091,8 +1143,13 @@ static int s5p_mfc_init_dpb(struct s5p_mfc_ctx *ctx, struct vb2_buffer *vb)
 	if (planes == 1)
 		address[1] = address[0] + ctx->luma_size;
 
-	/* The firmware retains these addresses for the lifetime of the DPB. */
-	if (initialized) {
+	/*
+	 * The firmware retains these addresses for the lifetime of the DPB, or
+	 * with dynamic DPB for as long as it uses the buffer.
+	 */
+	if (ctx->dynamic_dpb)
+		fixed = dpb->b && (ctx->dpb_used & BIT(vb->index));
+	if (fixed) {
 		if (dpb->cookie.raw.luma != address[0] ||
 		    dpb->cookie.raw.chroma != address[1] ||
 		    (planes == 3 && dpb->cookie.raw.chroma_1 != address[2])) {
@@ -1199,6 +1256,7 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		ctx->state = MFCINST_RUNNING;
 	}
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		s5p_mfc_dec_drop_refs(ctx);
 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
 		INIT_LIST_HEAD(&ctx->dst_queue);
 		ctx->dst_queue_cnt = 0;
@@ -1267,13 +1325,17 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
 		/* Mark destination as available for use by MFC */
 		spin_lock_irqsave(&dev->irqlock, flags);
-		set_bit(vb->index, &ctx->dec_dst_flag);
+		if (ctx->dynamic_dpb)
+			ctx->dpb_queued |= BIT(vb->index);
+		else
+			set_bit(vb->index, &ctx->dec_dst_flag);
 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
 		ctx->dst_queue_cnt++;
 		/* the firmware can take the imported buffers now */
 		if (vq->memory == VB2_MEMORY_DMABUF &&
 		    ctx->capture_state == QUEUE_BUFS_REQUESTED &&
-		    ctx->dst_bufs_cnt == ctx->total_dpb_count)
+		    (ctx->dynamic_dpb ||
+		     ctx->dst_bufs_cnt == ctx->total_dpb_count))
 			ctx->capture_state = QUEUE_BUFS_MMAPED;
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else {
