@@ -26,6 +26,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_vblank.h>
@@ -79,6 +80,11 @@
 /* Exynos3250, 3472, 5260, 5420 and 5422 only supported. */
 #define HWTRIGEN_PER_ENABLE		(1 << 31)
 
+/* gain of each color of the finished picture, 8 fractional bits */
+#define COLORGAINCON			0x1C0
+#define COLORGAIN_SHIFT			10
+#define COLORGAIN_ONE			0x100
+
 /* display mode change control register except exynos4 */
 #define VIDOUT_CON			0x000
 #define VIDOUT_CON_F_I80_LDI0		(0x2 << 8)
@@ -130,6 +136,7 @@ struct fimd_driver_data {
 	unsigned int has_bgr_support:1;
 	unsigned int has_two_masters:1;
 	unsigned int only_32bpp:1;
+	unsigned int has_color_gain:1;
 	unsigned int min_line_size;	/* bytes a window has to read per line */
 	unsigned int short_line_size;	/* shorter lines have to start aligned */
 };
@@ -190,6 +197,7 @@ static struct fimd_driver_data exynos5420_fimd_driver_data = {
 	.has_bgr_support = 1,
 	.has_two_masters = 1,
 	.only_32bpp = 1,
+	.has_color_gain = 1,
 	.min_line_size = 128,
 	.short_line_size = 256,
 };
@@ -229,8 +237,10 @@ struct fimd_context {
 	/* what each window scans out, for the SysMMUs of the two AXI masters */
 	struct exynos_sysmmu_stream	win_streams[WINDOWS_NR];
 	struct exynos_sysmmu_stream	streams[WINDOWS_NR];
-	spinlock_t			stream_lock;
+	spinlock_t			stream_lock;	/* streams, color_gain */
 	bool				streams_pending;
+	u32				color_gain;
+	bool				color_gain_pending;
 	bool				has_mic;	/* the output goes there */
 	bool				suspended;
 	bool				dp_clk_enabled;
@@ -559,13 +569,48 @@ static int fimd_check_line_load(struct fimd_context *ctx,
 	return 0;
 }
 
+/*
+ * The controller can only scale each color. Fail for any other matrix, so
+ * that user space applies it itself.
+ */
+static int fimd_ctm_to_gain(const struct drm_property_blob *blob, u32 *gain)
+{
+	const struct drm_color_ctm *ctm;
+	int i;
+
+	*gain = 0;
+	for (i = 0; i < 9; i++) {
+		u64 val, coeff = COLORGAIN_ONE;
+
+		if (blob) {
+			ctm = blob->data;
+			val = ctm->matrix[i];
+			/* sign and magnitude, 32 fractional bits */
+			coeff = ((val & ~BIT_ULL(63)) + BIT_ULL(23)) >> 24;
+			if (coeff && (val & BIT_ULL(63)))
+				return -EINVAL;
+		}
+
+		/* the diagonal */
+		if (i % 4 == 0) {
+			if (coeff > COLORGAIN_ONE)
+				return -EINVAL;
+			*gain = *gain << COLORGAIN_SHIFT | coeff;
+		} else if (blob && coeff) {
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
 static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
 	struct drm_display_mode *mode = &state->adjusted_mode;
 	struct fimd_context *ctx = crtc->ctx;
 	unsigned long ideal_clk, lcd_rate;
-	u32 clkdiv;
+	u32 clkdiv, gain;
 	int ret;
 
 	ret = fimd_check_line_size(ctx, state);
@@ -573,6 +618,10 @@ static int fimd_atomic_check(struct exynos_drm_crtc *crtc,
 		return ret;
 
 	ret = fimd_check_line_load(ctx, state);
+	if (ret)
+		return ret;
+
+	ret = fimd_ctm_to_gain(state->ctm, &gain);
 	if (ret)
 		return ret;
 
@@ -1130,6 +1179,39 @@ static void fimd_update_streams(struct fimd_context *ctx)
 	spin_unlock_irqrestore(&ctx->stream_lock, flags);
 }
 
+static void fimd_set_color_gain(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+
+	lockdep_assert_held(&ctx->stream_lock);
+
+	writel(ctx->color_gain, timing_base + COLORGAINCON);
+	ctx->color_gain_pending = false;
+}
+
+/* A change during a frame waits for the frame-done interrupt as well. */
+static void fimd_update_color_gain(struct fimd_context *ctx)
+{
+	void __iomem *timing_base = ctx->regs + ctx->driver_data->timing_base;
+	unsigned long flags;
+	u32 gain;
+
+	if (!ctx->driver_data->has_color_gain ||
+	    fimd_ctm_to_gain(ctx->crtc->base.state->ctm, &gain))
+		return;
+
+	spin_lock_irqsave(&ctx->stream_lock, flags);
+	if (gain != ctx->color_gain) {
+		ctx->color_gain = gain;
+		if ((readl(timing_base + VIDCON1) & VIDCON1_VSTATUS_MASK) ==
+		    VIDCON1_VSTATUS_ACTIVE)
+			ctx->color_gain_pending = true;
+		else
+			fimd_set_color_gain(ctx);
+	}
+	spin_unlock_irqrestore(&ctx->stream_lock, flags);
+}
+
 static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
 {
 	struct fimd_context *ctx = crtc->ctx;
@@ -1152,6 +1234,8 @@ static void fimd_atomic_flush(struct exynos_drm_crtc *crtc)
 		spin_unlock_irqrestore(&ctx->rgb_lock, flags);
 		ctx->rgb_update_pending = true;
 	}
+
+	fimd_update_color_gain(ctx);
 
 	exynos_crtc_handle_event(crtc);
 }
@@ -1286,6 +1370,9 @@ static void fimd_atomic_enable(struct exynos_drm_crtc *crtc)
 	ctx->rgb_update_pending = false;
 	ctx->rgb_held = false;
 	ctx->streams_pending = false;
+	/* no valid value, so that the first update writes the register */
+	ctx->color_gain = U32_MAX;
+	ctx->color_gain_pending = false;
 
 	/* if vblank was enabled status, enable it again. */
 	if (test_and_clear_bit(0, &ctx->irq_flags))
@@ -1509,6 +1596,8 @@ static irqreturn_t fimd_irq_handler(int irq, void *dev_id)
 		spin_lock(&ctx->stream_lock);
 		if (ctx->streams_pending && !ctx->suspended)
 			fimd_set_streams(ctx);
+		if (ctx->color_gain_pending && !ctx->suspended)
+			fimd_set_color_gain(ctx);
 		spin_unlock(&ctx->stream_lock);
 	}
 
@@ -1571,6 +1660,9 @@ static int fimd_bind(struct device *dev, struct device *master, void *data)
 			EXYNOS_DISPLAY_TYPE_LCD, &fimd_crtc_ops, ctx);
 	if (IS_ERR(ctx->crtc))
 		return PTR_ERR(ctx->crtc);
+
+	if (ctx->driver_data->has_color_gain)
+		drm_crtc_enable_color_mgmt(&ctx->crtc->base, 0, true, 0);
 
 	if (ctx->driver_data->has_dp_clk) {
 		ctx->dp_clk.enable = fimd_dp_clock_enable;
