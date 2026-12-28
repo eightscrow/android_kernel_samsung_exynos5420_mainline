@@ -196,10 +196,23 @@ static int bl_set_rate(unsigned int cl, unsigned int khz)
 
 static unsigned int bl_a15_lo;	/* first listed A15 OPP index */
 
+/*
+ * The A7 clock while that cluster is off: the rate of the boot loader. The
+ * firmware runs the A7 at it in system sleep, and the clock driver writes the
+ * PLL back after a wake, when the cluster is off again.
+ */
+#define BL_KFC_PARK_KHZ	600000
+
 static int bl_migrate(unsigned int cl)
 {
-	int ret = exynos5420_cluster_migrate(cl);
+	int ret;
 
+	if (cl == EXYNOS5420_CLUSTER_A15) {
+		ret = bl_set_rate(EXYNOS5420_CLUSTER_KFC, BL_KFC_PARK_KHZ);
+		if (ret)
+			return ret;
+	}
+	ret = exynos5420_cluster_migrate(cl);
 	bl_publish(exynos5420_cluster_current());
 	return ret;
 }
