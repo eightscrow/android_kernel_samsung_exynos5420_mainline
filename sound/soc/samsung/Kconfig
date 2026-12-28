@@ -115,6 +115,15 @@ config SND_SOC_ARNDALE
 	select MFD_WM8994
 	select SND_SOC_WM8994
 
+config SND_SOC_SAMSUNG_CHAGALL_WM5102
+	tristate "SoC I2S Audio support for WM5102 on the Galaxy Tab S 10.5"
+	depends on SND_SOC_SAMSUNG && MFD_WM5102 && SPI
+	select SND_SAMSUNG_I2S
+	select SND_SOC_WM5102
+	help
+	  Say Y here for the speakers, microphones and headset of the
+	  Samsung Galaxy Tab S 10.5.
+
 config SND_SOC_SAMSUNG_TM2_WM5110
 	tristate "SoC I2S Audio support for WM5110 on TM2 board"
 	depends on SND_SOC_SAMSUNG && MFD_ARIZONA && MFD_WM5110 && I2C && SPI_MASTER
