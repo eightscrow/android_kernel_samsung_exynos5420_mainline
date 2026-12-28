@@ -450,9 +450,10 @@ static void cs_inbound_setup(unsigned int ob, struct cs_stats *st)
 
 /*
  * Logical CPUs 1-3 run on cores 1-3 of the cluster CPU0 is on, CPUs 5-7 (never
- * online) name the same cores of the other cluster.  Rewrite them after CPU0
- * switched (every path: suspend, migration, debugfs), while they are all
- * offline, so hotplug boots them on the cluster CPU0 is on.
+ * online, absent with four possible CPUs) name the same cores of the other
+ * cluster.  Rewrite them after CPU0 switched (every path: suspend, migration,
+ * debugfs), while they are all offline, so hotplug boots them on the cluster
+ * CPU0 is on.
  */
 static bool cs_map_ok;
 
@@ -460,7 +461,7 @@ static void cs_remap_secondaries(unsigned int cluster)
 {
 	unsigned int j;
 
-	for (j = 1; j < 8; j++) {
+	for (j = 1; j < min(nr_cpu_ids, 8U); j++) {
 		if (j == 4)
 			continue;
 		cpu_logical_map(j) = ((j < 4 ? cluster : !cluster) << 8) | (j & 3);
@@ -682,7 +683,7 @@ static void cs_set_map(unsigned int cluster)
 {
 	unsigned int j;
 
-	for (j = 0; j < 8; j++)
+	for (j = 0; j < min(nr_cpu_ids, 8U); j++)
 		cpu_logical_map(j) = ((j < 4 ? cluster : !cluster) << 8) | (j & 3);
 }
 
@@ -1365,9 +1366,13 @@ static int __init exynos5420_cs_init(void)
 	cs_ready = true;
 	cpu_pm_register_notifier(&cs_gic_pm_nb);
 
-	/* the remap in cs_remap_secondaries() assumes the stock 8-CPU layout */
-	cs_map_ok = nr_cpu_ids == 8;
-	for (i = 0; cs_map_ok && i < 8; i++)
+	/*
+	 * The remap in cs_remap_secondaries() assumes the stock 8-CPU layout, or
+	 * only its four A15 cores. The MPIDR hash of cpu_suspend() then has no
+	 * cluster number: core n of both clusters shares the save slot n.
+	 */
+	cs_map_ok = nr_cpu_ids == 8 || nr_cpu_ids == 4;
+	for (i = 0; cs_map_ok && i < nr_cpu_ids; i++)
 		cs_map_ok = cpu_logical_map(i) == ((i / 4) << 8 | (i & 3));
 	if (!cs_map_ok)
 		pr_warn("unexpected CPU map, cluster migration disabled\n");
