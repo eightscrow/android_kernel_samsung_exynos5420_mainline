@@ -235,6 +235,10 @@
 #define CLK_MOUT_MSPLL_CPU	664
 #define CLK_MOUT_KPLL		665
 #define CLK_MOUT_MSPLL_KFC	666
+#define CLK_MOUT_SCLK_CPLL	667
+#define CLK_MOUT_MMC0		668
+#define CLK_MOUT_SPI1		669
+#define CLK_MOUT_SCLK_DPLL	670
 
 
 /* divider clocks */
@@ -270,5 +274,6 @@
 #define CLK_FF_DOUT_SPLL2	797
 #define CLK_DOUT_PCLK_DREX0	798
 #define CLK_DOUT_PCLK_DREX1	799
+#define CLK_DOUT_SPI1		800
 
 #endif /* _DT_BINDINGS_CLOCK_EXYNOS_5420_H */

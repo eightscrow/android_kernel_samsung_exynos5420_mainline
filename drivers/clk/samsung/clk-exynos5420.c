@@ -141,7 +141,7 @@
 #define DIV_KFC0		0x28500
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR			(CLK_DOUT_PCLK_DREX1 + 1)
+#define CLKS_NR			(CLK_DOUT_SPI1 + 1)
 
 /* Exynos5x SoC type */
 enum exynos5x_soc {
@@ -679,8 +679,8 @@ static const struct samsung_mux_clock exynos5x_mux_clks[] __initconst = {
 	MUX(0, "mout_sclk_rpll", mout_rpll_p, SRC_TOP6, 16, 1),
 	MUX_F(CLK_MOUT_EPLL, "mout_sclk_epll", mout_epll_p, SRC_TOP6, 20, 1,
 			CLK_SET_RATE_PARENT, 0),
-	MUX(0, "mout_sclk_dpll", mout_dpll_p, SRC_TOP6, 24, 1),
-	MUX(0, "mout_sclk_cpll", mout_cpll_p, SRC_TOP6, 28, 1),
+	MUX(CLK_MOUT_SCLK_DPLL, "mout_sclk_dpll", mout_dpll_p, SRC_TOP6, 24, 1),
+	MUX(CLK_MOUT_SCLK_CPLL, "mout_sclk_cpll", mout_cpll_p, SRC_TOP6, 28, 1),
 
 	MUX(0, "mout_sw_aclk400_isp", mout_sw_aclk400_isp_p,
 			SRC_TOP10, 0, 1),
@@ -746,7 +746,7 @@ static const struct samsung_mux_clock exynos5x_mux_clks[] __initconst = {
 
 	/* FSYS Block */
 	MUX(0, "mout_usbd301", mout_group2_p, SRC_FSYS, 4, 3),
-	MUX(0, "mout_mmc0", mout_group2_p, SRC_FSYS, 8, 3),
+	MUX(CLK_MOUT_MMC0, "mout_mmc0", mout_group2_p, SRC_FSYS, 8, 3),
 	MUX(0, "mout_mmc1", mout_group2_p, SRC_FSYS, 12, 3),
 	MUX(0, "mout_mmc2", mout_group2_p, SRC_FSYS, 16, 3),
 	MUX(0, "mout_usbd300", mout_group2_p, SRC_FSYS, 20, 3),
@@ -764,7 +764,7 @@ static const struct samsung_mux_clock exynos5x_mux_clks[] __initconst = {
 	MUX(0, "mout_audio1", mout_audio1_p, SRC_PERIC1, 12, 3),
 	MUX(0, "mout_audio2", mout_audio2_p, SRC_PERIC1, 16, 3),
 	MUX(0, "mout_spi0", mout_group2_p, SRC_PERIC1, 20, 3),
-	MUX(0, "mout_spi1", mout_group2_p, SRC_PERIC1, 24, 3),
+	MUX(CLK_MOUT_SPI1, "mout_spi1", mout_group2_p, SRC_PERIC1, 24, 3),
 	MUX(0, "mout_spi2", mout_group2_p, SRC_PERIC1, 28, 3),
 
 	/* ISP Block */
@@ -887,7 +887,7 @@ static const struct samsung_div_clock exynos5x_div_clks[] __initconst = {
 
 	/* SPI */
 	DIV(0, "dout_spi0", "mout_spi0", DIV_PERIC1, 20, 4),
-	DIV(0, "dout_spi1", "mout_spi1", DIV_PERIC1, 24, 4),
+	DIV(CLK_DOUT_SPI1, "dout_spi1", "mout_spi1", DIV_PERIC1, 24, 4),
 	DIV(0, "dout_spi2", "mout_spi2", DIV_PERIC1, 28, 4),
 
 
