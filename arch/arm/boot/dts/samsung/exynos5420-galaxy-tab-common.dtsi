@@ -116,6 +116,7 @@
 };
 
 &hsi2c_7 {
+	clock-frequency = <400000>;
 	status = "okay";
 
 	pmic@66 {
