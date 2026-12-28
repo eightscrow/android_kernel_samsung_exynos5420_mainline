@@ -708,10 +708,12 @@ static unsigned int cs_ib_common_on, cs_ob_tmo;	/* warnings */
 /* maxima: stop_machine entry, inbound alive, all resumed, outbound off */
 static u32 cs_par_max_entry_us, cs_par_max_alive_us, cs_par_max_res_us, cs_par_max_done_us;
 
+/* What a CPU wrote before the barrier is seen by all others behind it. */
 static void cs_par_sync(struct cs_par *p, unsigned int i)
 {
+	smp_mb__before_atomic();
 	atomic_inc(&p->bar[i]);
-	while (atomic_read(&p->bar[i]) < p->ncpus)
+	while (atomic_read_acquire(&p->bar[i]) < p->ncpus)
 		cpu_relax();
 }
 
