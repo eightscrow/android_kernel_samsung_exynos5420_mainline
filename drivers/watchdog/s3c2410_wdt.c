@@ -28,6 +28,8 @@
 #include <linux/regmap.h>
 #include <linux/delay.h>
 #include <linux/math64.h>
+#include <linux/notifier.h>
+#include <linux/reboot.h>
 
 #define S3C2410_WTCON		0x00
 #define S3C2410_WTDAT		0x04
@@ -203,6 +205,8 @@ struct s3c2410_wdt {
 	unsigned long		wtdat_save;
 	struct watchdog_device	wdt_device;
 	struct notifier_block	freq_transition;
+	struct notifier_block	reboot_nb;
+	bool			restarting;
 	const struct s3c2410_wdt_variant *drv_data;
 	struct regmap *pmureg;
 	u32 max_cnt;
@@ -517,7 +521,8 @@ static int s3c2410wdt_keepalive(struct watchdog_device *wdd)
 	unsigned long flags;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-	writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+	if (!wdt->restarting)
+		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	return 0;
@@ -767,6 +772,29 @@ static void s3c2410wdt_wdt_disable_action(void *data)
 	s3c2410wdt_enable(data, false);
 }
 
+/*
+ * User space keeps running while the devices shut down for a restart. Ignore
+ * its keepalives from here on, so that a restart that hangs ends in a reset.
+ */
+static int s3c2410wdt_reboot_notify(struct notifier_block *nb,
+				    unsigned long action, void *data)
+{
+	struct s3c2410_wdt *wdt = container_of(nb, struct s3c2410_wdt,
+					       reboot_nb);
+	unsigned long flags;
+
+	if (action != SYS_RESTART || !watchdog_active(&wdt->wdt_device))
+		return NOTIFY_DONE;
+
+	s3c2410wdt_keepalive(&wdt->wdt_device);
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	wdt->restarting = true;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+
+	return NOTIFY_OK;
+}
+
 static int s3c2410wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -884,6 +912,11 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, wdt);
 
+	wdt->reboot_nb.notifier_call = s3c2410wdt_reboot_notify;
+	ret = devm_register_reboot_notifier(dev, &wdt->reboot_nb);
+	if (ret)
+		return ret;
+
 	/* print out a statement of readiness */
 
 	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
@@ -899,6 +932,9 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 static void s3c2410wdt_shutdown(struct platform_device *dev)
 {
 	struct s3c2410_wdt *wdt = platform_get_drvdata(dev);
+
+	if (wdt->restarting)
+		return;
 
 	s3c2410wdt_enable(wdt, false);
 	s3c2410wdt_stop(&wdt->wdt_device);
