@@ -109,6 +109,10 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 #endif
 		break;
 
+	case DRM_PANFROST_PARAM_CHAGALL_DUAL_CG:
+		param->value = panfrost_gpu_dual_cg_enabled(pfdev) ? 1 : 0;
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -285,8 +289,14 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	if (!args->jc)
 		return -EINVAL;
 
-	if (args->requirements & ~JOB_REQUIREMENTS)
+	if (args->requirements & ~(JOB_REQUIREMENTS | PANFROST_JD_REQ_ALL_CORE_GROUPS))
 		return -EINVAL;
+
+	if (args->requirements & PANFROST_JD_REQ_ALL_CORE_GROUPS) {
+		if (!panfrost_gpu_dual_cg_enabled(pfdev) ||
+		    !(args->requirements & PANFROST_JD_REQ_FS))
+			return -EINVAL;
+	}
 
 	if (args->out_sync > 0) {
 		sync_out = drm_syncobj_find(file, args->out_sync);

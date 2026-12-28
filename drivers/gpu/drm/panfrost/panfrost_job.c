@@ -132,11 +132,17 @@ static void panfrost_job_write_affinity(struct panfrost_device *pfdev,
 	u64 affinity;
 
 	/*
-	 * Use all cores for now.
-	 * Eventually we may need to support tiler only jobs and h/w with
-	 * multiple (2) coherent core groups
+	 * Restrict default job affinity to the powered first core group.
+	 * Fragment jobs on JS0 may opt in to both core groups when mode 2
+	 * is active and both groups are confirmed ready.
 	 */
-	affinity = pfdev->features.shader_present;
+	if (js == 0 &&
+	    (requirements & PANFROST_JD_REQ_ALL_CORE_GROUPS) &&
+	    panfrost_gpu_dual_cg_available(pfdev))
+		affinity = pfdev->features.shader_present;
+	else
+		affinity = pfdev->features.shader_present &
+			   panfrost_gpu_get_core_mask(pfdev);
 
 	job_write(pfdev, JS_AFFINITY_NEXT_LO(js), lower_32_bits(affinity));
 	job_write(pfdev, JS_AFFINITY_NEXT_HI(js), upper_32_bits(affinity));
@@ -734,7 +740,17 @@ panfrost_reset(struct panfrost_device *pfdev,
 	spin_unlock(&pfdev->js->job_lock);
 
 	/* Proceed with reset now. */
-	panfrost_device_reset(pfdev);
+	atomic_set(&pfdev->dual_cg_ready, 0);
+	ret = panfrost_device_reset(pfdev);
+	if (ret) {
+		dev_err(pfdev->dev, "GPU reset failed (%d)\n", ret);
+		job_write(pfdev, JOB_INT_MASK, 0);
+		atomic_set(&pfdev->reset.pending, 0);
+		for (i = 0; i < NUM_JOB_SLOTS; i++)
+			drm_sched_start(&pfdev->js->queue[i].sched, ret);
+		dma_fence_end_signalling(cookie);
+		return;
+	}
 
 	/* panfrost_device_reset() unmasks job interrupts, but we want to
 	 * keep them masked a bit longer.

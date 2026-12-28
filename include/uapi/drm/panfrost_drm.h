@@ -43,6 +43,7 @@ extern "C" {
 
 #define PANFROST_JD_REQ_FS (1 << 0)
 #define PANFROST_JD_REQ_CYCLE_COUNT (1 << 1)
+#define PANFROST_JD_REQ_ALL_CORE_GROUPS (1 << 2)
 /**
  * struct drm_panfrost_submit - ioctl argument for submitting commands to the 3D
  * engine.
@@ -178,6 +179,8 @@ enum drm_panfrost_param {
 	DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP,
 	DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY,
 };
+
+#define DRM_PANFROST_PARAM_CHAGALL_DUAL_CG	0x43480001
 
 struct drm_panfrost_get_param {
 	__u32 param;

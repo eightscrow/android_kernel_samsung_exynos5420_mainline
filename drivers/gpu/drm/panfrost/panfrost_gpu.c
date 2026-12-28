@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 
@@ -18,6 +19,11 @@
 #include "panfrost_gpu.h"
 #include "panfrost_perfcnt.h"
 #include "panfrost_regs.h"
+
+static unsigned int core_group_mode = 2;
+module_param(core_group_mode, uint, 0444);
+MODULE_PARM_DESC(core_group_mode,
+		 "Mali-T628 MP6 core group mode (0=CG0, 1=power both, 2=per-job opt-in)");
 
 static irqreturn_t panfrost_gpu_irq_handler(int irq, void *data)
 {
@@ -61,6 +67,8 @@ int panfrost_gpu_soft_reset(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
+
+	atomic_set(&pfdev->dual_cg_ready, 0);
 
 	gpu_write(pfdev, GPU_INT_MASK, 0);
 	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_RESET_COMPLETED);
@@ -347,6 +355,24 @@ static void panfrost_gpu_init_features(struct panfrost_device *pfdev)
 
 	dev_info(pfdev->dev, "shader_present=0x%0llx l2_present=0x%0llx",
 		 pfdev->features.shader_present, pfdev->features.l2_present);
+
+	if (core_group_mode > 2) {
+		dev_warn_once(pfdev->dev,
+			      "invalid core_group_mode %u, forcing 0\n",
+			      core_group_mode);
+		pfdev->core_group_mode = 0;
+	} else if (core_group_mode &&
+		   (!panfrost_model_eq(pfdev, 0x620) ||
+		    (pfdev->features.revision & ~0xf) != 0x0010 ||
+		    pfdev->features.l2_present != 0x11 ||
+		    pfdev->features.shader_present != 0x3f)) {
+		dev_info_once(pfdev->dev,
+			      "core_group_mode %u unsupported on this GPU, forcing 0\n",
+			      core_group_mode);
+		pfdev->core_group_mode = 0;
+	} else {
+		pfdev->core_group_mode = core_group_mode;
+	}
 }
 
 void panfrost_cycle_counter_get(struct panfrost_device *pfdev)
@@ -395,10 +421,8 @@ unsigned long long panfrost_timestamp_read(struct panfrost_device *pfdev)
 	return ((u64)hi << 32) | lo;
 }
 
-static u64 panfrost_get_core_mask(struct panfrost_device *pfdev)
+u64 panfrost_gpu_get_core_mask(struct panfrost_device *pfdev)
 {
-	u64 core_mask;
-
 	if (pfdev->features.l2_present == 1)
 		return U64_MAX;
 
@@ -409,50 +433,105 @@ static u64 panfrost_get_core_mask(struct panfrost_device *pfdev)
 	 * the first core group set. AND them together to generate
 	 * a mask of cores in the first core group.
 	 */
-	core_mask = ~(pfdev->features.l2_present - 1) &
-		     (pfdev->features.l2_present - 2);
-	dev_info_once(pfdev->dev, "using only 1st core group (%lu cores from %lu)\n",
-		      hweight64(core_mask),
-		      hweight64(pfdev->features.shader_present));
-
-	return core_mask;
+	return ~(pfdev->features.l2_present - 1) &
+		(pfdev->features.l2_present - 2);
 }
 
-void panfrost_gpu_power_on(struct panfrost_device *pfdev)
+static int panfrost_gpu_power_on_masks(struct panfrost_device *pfdev,
+				       u64 l2_mask, u64 shader_mask)
 {
 	int ret;
 	u32 val;
-	u64 core_mask;
 
-	panfrost_gpu_init_quirks(pfdev);
-	core_mask = panfrost_get_core_mask(pfdev);
-
-	gpu_write(pfdev, L2_PWRON_LO, pfdev->features.l2_present & core_mask);
+	gpu_write(pfdev, L2_PWRON_LO, l2_mask);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + L2_READY_LO,
-		val, val == (pfdev->features.l2_present & core_mask),
-		10, 20000);
-	if (ret)
-		dev_err(pfdev->dev, "error powering up gpu L2");
+					 val, val == l2_mask, 10, 20000);
+	if (ret) {
+		dev_err(pfdev->dev, "error powering up gpu L2 (mask 0x%llx)\n",
+			l2_mask);
+		return ret;
+	}
 
-	gpu_write(pfdev, SHADER_PWRON_LO,
-		  pfdev->features.shader_present & core_mask);
+	gpu_write(pfdev, SHADER_PWRON_LO, shader_mask);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_READY_LO,
-		val, val == (pfdev->features.shader_present & core_mask),
-		10, 20000);
-	if (ret)
-		dev_err(pfdev->dev, "error powering up gpu shader");
+					 val, val == shader_mask, 10, 20000);
+	if (ret) {
+		dev_err(pfdev->dev,
+			"error powering up gpu shader (mask 0x%llx)\n",
+			shader_mask);
+		return ret;
+	}
 
 	gpu_write(pfdev, TILER_PWRON_LO, pfdev->features.tiler_present);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + TILER_READY_LO,
-		val, val == pfdev->features.tiler_present, 10, 1000);
-	if (ret)
-		dev_err(pfdev->dev, "error powering up gpu tiler");
+					 val,
+					 val == pfdev->features.tiler_present,
+					 10, 1000);
+	if (ret) {
+		dev_err(pfdev->dev, "error powering up gpu tiler\n");
+		return ret;
+	}
+
+	return 0;
+}
+
+bool panfrost_gpu_dual_cg_enabled(struct panfrost_device *pfdev)
+{
+	return pfdev->core_group_mode == 2;
+}
+
+bool panfrost_gpu_dual_cg_available(struct panfrost_device *pfdev)
+{
+	return pfdev->core_group_mode == 2 &&
+	       atomic_read(&pfdev->dual_cg_ready) &&
+	       !atomic_read(&pfdev->reset.pending);
+}
+
+int panfrost_gpu_power_on(struct panfrost_device *pfdev)
+{
+	int ret;
+	u64 core_mask;
+
+	atomic_set(&pfdev->dual_cg_ready, 0);
+	panfrost_gpu_init_quirks(pfdev);
+	core_mask = panfrost_gpu_get_core_mask(pfdev);
+
+	if (pfdev->core_group_mode >= 1) {
+		ret = panfrost_gpu_power_on_masks(pfdev,
+						  pfdev->features.l2_present,
+						  pfdev->features.shader_present);
+		if (!ret) {
+			atomic_set(&pfdev->dual_cg_ready, 1);
+			dev_info_once(pfdev->dev,
+				      "powered both core groups (mode %u)\n",
+				      pfdev->core_group_mode);
+			return 0;
+		}
+
+		dev_err(pfdev->dev,
+			"dual core group power-on failed (%d), falling back to mode 0\n",
+			ret);
+		pfdev->core_group_mode = 0;
+		panfrost_gpu_power_off(pfdev);
+	}
+
+	if (pfdev->features.l2_present != 1)
+		dev_info_once(pfdev->dev,
+			      "using only 1st core group (%lu cores from %lu)\n",
+			      hweight64(pfdev->features.shader_present & core_mask),
+			      hweight64(pfdev->features.shader_present));
+
+	return panfrost_gpu_power_on_masks(pfdev,
+					   pfdev->features.l2_present & core_mask,
+					   pfdev->features.shader_present & core_mask);
 }
 
 void panfrost_gpu_power_off(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
+
+	atomic_set(&pfdev->dual_cg_ready, 0);
 
 	gpu_write(pfdev, SHADER_PWROFF_LO, pfdev->features.shader_present);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_PWRTRANS_LO,
@@ -509,7 +588,9 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
-	panfrost_gpu_power_on(pfdev);
+	err = panfrost_gpu_power_on(pfdev);
+	if (err)
+		return err;
 
 	return 0;
 }

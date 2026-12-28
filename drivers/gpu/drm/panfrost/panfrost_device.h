@@ -142,6 +142,8 @@ struct panfrost_device {
 	struct panfrost_features features;
 	const struct panfrost_compatible *comp;
 	DECLARE_BITMAP(is_suspended, PANFROST_COMP_BIT_MAX);
+	unsigned int core_group_mode;
+	atomic_t dual_cg_ready;
 
 	spinlock_t as_lock;
 	unsigned long as_in_use_mask;
@@ -244,7 +246,7 @@ int panfrost_unstable_ioctl_check(void);
 
 int panfrost_device_init(struct panfrost_device *pfdev);
 void panfrost_device_fini(struct panfrost_device *pfdev);
-void panfrost_device_reset(struct panfrost_device *pfdev);
+int panfrost_device_reset(struct panfrost_device *pfdev);
 
 extern const struct dev_pm_ops panfrost_pm_ops;
 

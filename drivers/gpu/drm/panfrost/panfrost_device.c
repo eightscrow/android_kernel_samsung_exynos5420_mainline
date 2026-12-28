@@ -403,13 +403,22 @@ bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
 	return false;
 }
 
-void panfrost_device_reset(struct panfrost_device *pfdev)
+int panfrost_device_reset(struct panfrost_device *pfdev)
 {
-	panfrost_gpu_soft_reset(pfdev);
+	int err;
 
-	panfrost_gpu_power_on(pfdev);
+	err = panfrost_gpu_soft_reset(pfdev);
+	if (err)
+		return err;
+
+	err = panfrost_gpu_power_on(pfdev);
+	if (err)
+		return err;
+
 	panfrost_mmu_reset(pfdev);
 	panfrost_job_enable_interrupts(pfdev);
+
+	return 0;
 }
 
 static int panfrost_device_runtime_resume(struct device *dev)
@@ -433,11 +442,17 @@ static int panfrost_device_runtime_resume(struct device *dev)
 		}
 	}
 
-	panfrost_device_reset(pfdev);
+	ret = panfrost_device_reset(pfdev);
+	if (ret)
+		goto err_reset;
+
 	panfrost_devfreq_resume(pfdev);
 
 	return 0;
 
+err_reset:
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT) && pfdev->bus_clock)
+		clk_disable(pfdev->bus_clock);
 err_bus_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
 		clk_disable(pfdev->clock);
