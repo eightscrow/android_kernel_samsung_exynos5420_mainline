@@ -59,6 +59,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/smp.h>
 #include <linux/stop_machine.h>
@@ -1306,6 +1307,51 @@ static int cs_gic_pm_notify(struct notifier_block *nb, unsigned long cmd,
 static struct notifier_block cs_gic_pm_nb = {
 	.notifier_call = cs_gic_pm_notify,
 };
+
+static struct platform_device *cs_kfc_pdev;
+
+/**
+ * exynos5420_kfc_device() - device that owns the A7 clock, supply and OPPs
+ *
+ * CPU4 when the A7 cores are possible CPUs. Otherwise a device made for the A7
+ * node, which has the status "fail" so that it is no possible CPU: user space
+ * then sees the four CPUs that can run at the same time.
+ */
+struct device *exynos5420_kfc_device(void)
+{
+	if (nr_cpu_ids > 4)
+		return get_cpu_device(4);
+	return cs_kfc_pdev ? &cs_kfc_pdev->dev : NULL;
+}
+EXPORT_SYMBOL_GPL(exynos5420_kfc_device);
+
+static int __init exynos5420_kfc_device_init(void)
+{
+	struct platform_device *pdev;
+	struct device_node *np;
+	int ret;
+
+	if (nr_cpu_ids > 4 || !exynos5420_bl_cpufreq_wanted())
+		return 0;
+	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a7");
+	if (!np)
+		return 0;
+
+	pdev = platform_device_alloc("exynos5420-kfc", PLATFORM_DEVID_NONE);
+	if (!pdev) {
+		of_node_put(np);
+		return -ENOMEM;
+	}
+	pdev->dev.of_node = np;
+	ret = platform_device_add(pdev);
+	if (ret) {
+		platform_device_put(pdev);
+		return ret;
+	}
+	cs_kfc_pdev = pdev;
+	return 0;
+}
+subsys_initcall(exynos5420_kfc_device_init);
 
 static int __init exynos5420_cs_init(void)
 {

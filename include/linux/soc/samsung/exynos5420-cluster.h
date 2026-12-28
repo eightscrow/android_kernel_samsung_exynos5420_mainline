@@ -9,15 +9,19 @@
 #include <linux/errno.h>
 #include <linux/of.h>
 
+struct device;
+
 #define EXYNOS5420_CLUSTER_A15	0
 #define EXYNOS5420_CLUSTER_KFC	1
 
 #if defined(CONFIG_ARM) && IS_ENABLED(CONFIG_ARCH_EXYNOS) && IS_ENABLED(CONFIG_PM_SLEEP)
 unsigned int exynos5420_cluster_current(void);
 int exynos5420_cluster_migrate(unsigned int target);
+struct device *exynos5420_kfc_device(void);
 #else
 static inline unsigned int exynos5420_cluster_current(void) { return 0; }
 static inline int exynos5420_cluster_migrate(unsigned int target) { return -ENODEV; }
+static inline struct device *exynos5420_kfc_device(void) { return NULL; }
 #endif
 
 /*
