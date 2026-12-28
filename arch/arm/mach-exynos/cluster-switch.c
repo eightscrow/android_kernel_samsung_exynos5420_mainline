@@ -123,7 +123,8 @@ static struct cs_stats cs_last;		/* last switch */
 /*
  * Crash breadcrumbs in the reserved page in front of the sec_log ring: they
  * survive a watchdog reset, and exynos5420_cs_init() prints the previous
- * boot's before the first switch.  Every word is (switch seq << 8) | stage:
+ * boot's.  They stay until the first switch, because a reset can lead through
+ * a short start in charging mode.  Every word is (switch seq << 8) | stage:
  * cpu[n] = logical CPU n in a parallel switch (0x01..0x0f before and in
  * cpu_suspend, 0x20..0x2f after, 0x30.. abort), inb[n] = the inbound stub on
  * core n (0x10 entered, 0x11 released, 0x12 outbound off, 0x1d parked,
@@ -160,6 +161,10 @@ static void cs_tr_begin(void)
 	cs_seq++;
 	if (!cs_trace)
 		return;
+	if (cs_seq == 1) {
+		memset_io(cs_trace, 0, sizeof(struct cs_trace));
+		writel_relaxed(CS_TRACE_MAGIC, &cs_trace->magic);
+	}
 	writel_relaxed(cs_seq, &cs_trace->seq);
 	dsb(st);
 	WRITE_ONCE((&cs_go)[3], cs_trace_phys + offsetof(struct cs_trace, inb));
@@ -1403,9 +1408,6 @@ static int __init exynos5420_cs_init(void)
 					readl_relaxed(&cs_trace->inb[3]),
 					readl_relaxed(&cs_trace->lead),
 					readl_relaxed(&cs_trace->single));
-			memset_io(cs_trace, 0, sizeof(struct cs_trace));
-			writel_relaxed(CS_TRACE_MAGIC, &cs_trace->magic);
-			dsb(st);
 		}
 	}
 
