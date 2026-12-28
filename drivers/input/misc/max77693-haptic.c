@@ -16,6 +16,7 @@
 #include <linux/input.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
@@ -60,6 +61,7 @@ struct max77693_haptic {
 	bool suspend_state;
 	unsigned int magnitude;
 	unsigned int pwm_duty;
+	unsigned int max_duty_ns;
 	enum max77693_haptic_motor_type type;
 	enum max77693_haptic_pulse_mode mode;
 
@@ -73,6 +75,8 @@ static int max77693_haptic_set_duty_cycle(struct max77693_haptic *haptic)
 
 	pwm_init_state(haptic->pwm_dev, &state);
 	state.duty_cycle = (state.period + haptic->pwm_duty) / 2;
+	if (haptic->max_duty_ns && state.duty_cycle > haptic->max_duty_ns)
+		state.duty_cycle = haptic->max_duty_ns;
 
 	error = pwm_apply_might_sleep(haptic->pwm_dev, &state);
 	if (error) {
@@ -175,6 +179,8 @@ static void max77693_haptic_enable(struct max77693_haptic *haptic)
 
 	pwm_init_state(haptic->pwm_dev, &state);
 	state.duty_cycle = (state.period + haptic->pwm_duty) / 2;
+	if (haptic->max_duty_ns && state.duty_cycle > haptic->max_duty_ns)
+		state.duty_cycle = haptic->max_duty_ns;
 	state.enabled = true;
 
 	error = pwm_apply_might_sleep(haptic->pwm_dev, &state);
@@ -204,26 +210,13 @@ err_enable_lowsys:
 
 static void max77693_haptic_disable(struct max77693_haptic *haptic)
 {
-	int error;
-
 	if (!haptic->enabled)
 		return;
 
-	error = max77693_haptic_configure(haptic, false);
-	if (error)
-		return;
-
-	error = max77693_haptic_lowsys(haptic, false);
-	if (error)
-		goto err_disable_lowsys;
-
+	max77693_haptic_configure(haptic, false);
+	max77693_haptic_lowsys(haptic, false);
 	pwm_disable(haptic->pwm_dev);
 	haptic->enabled = false;
-
-	return;
-
-err_disable_lowsys:
-	max77693_haptic_configure(haptic, true);
 }
 
 static void max77693_haptic_play_work(struct work_struct *work)
@@ -256,7 +249,13 @@ static int max77693_haptic_play_effect(struct input_dev *dev, void *data,
 	 * - pwm_duty = (magnitude * pwm_period) / MAX_MAGNITUDE(0xFFFF)
 	 */
 	pwm_get_args(haptic->pwm_dev, &pargs);
-	period_mag_multi = (u64)pargs.period * haptic->magnitude;
+	if (haptic->max_duty_ns && haptic->max_duty_ns < pargs.period) {
+		u64 max_span = haptic->max_duty_ns > pargs.period / 2 ?
+			       (u64)(haptic->max_duty_ns - pargs.period / 2) * 2 : 0;
+		period_mag_multi = max_span * haptic->magnitude;
+	} else {
+		period_mag_multi = (u64)pargs.period * haptic->magnitude;
+	}
 	haptic->pwm_duty = (unsigned int)(period_mag_multi >>
 						MAX_MAGNITUDE_SHIFT);
 
@@ -340,6 +339,9 @@ static int max77693_haptic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to get pwm device\n");
 		return PTR_ERR(haptic->pwm_dev);
 	}
+
+	device_property_read_u32(&pdev->dev, "maxim,max-duty-ns",
+				 &haptic->max_duty_ns);
 
 	haptic->motor_reg = devm_regulator_get(&pdev->dev, "haptic");
 	if (IS_ERR(haptic->motor_reg)) {
