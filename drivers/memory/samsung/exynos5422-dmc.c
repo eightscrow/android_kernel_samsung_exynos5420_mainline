@@ -9,6 +9,7 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq-event.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
@@ -20,6 +21,9 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/thermal.h>
+#include <linux/units.h>
+#include <linux/workqueue.h>
 #include "../jedec_ddr.h"
 #include "../of_memory.h"
 
@@ -41,6 +45,13 @@ MODULE_PARM_DESC(irqmode, "Enable IRQ mode (0=off [default], 1=on)");
 #define USE_MX_MSPLL_TIMINGS			(1)
 #define USE_BPLL_TIMINGS			(0)
 #define EXYNOS5_AREF_NORMAL			(0x2e)
+
+#define COLD_TEMP	(10 * MILLIDEGREE_PER_DEGREE)
+#define COLD_TEMP_END	(15 * MILLIDEGREE_PER_DEGREE)
+#define COLD_POLL	(10 * HZ)
+#define COLD_POLL_WARM	(60 * HZ)
+#define COLD_VOLT	37500
+#define COLD_VOLT_MIN	950000
 
 #define DREX_PPCCLKCON		(0x0130)
 #define DREX_PEREV2CONFIG	(0x013c)
@@ -117,7 +128,7 @@ struct dmc_opp_table {
  * @base_drexi0:	DREX0 registers mapping
  * @base_drexi1:	DREX1 registers mapping
  * @clk_regmap:		regmap for clock controller registers
- * @lock:		protects curr_rate and frequency/voltage setting section
+ * @lock:		serializes frequency, voltage and cold-margin changes
  * @curr_rate:		current frequency
  * @curr_volt:		current voltage
  * @opp:		OPP table
@@ -146,6 +157,9 @@ struct dmc_opp_table {
  * @total:		total time between devfreq events
  * @in_irq_mode:	whether running in interrupt mode (true)
  *			or polling (false)
+ * @keep_refresh:	another driver sets the refresh interval
+ * @cold:		the chip needs more voltage because it is cold
+ * @cold_work:		checks the temperature of the chip
  *
  * The main structure for the Dynamic Memory Controller which covers clocks,
  * memory regions, HW information, parameters and current operating mode.
@@ -157,7 +171,6 @@ struct exynos5_dmc {
 	void __iomem *base_drexi0;
 	void __iomem *base_drexi1;
 	struct regmap *clk_regmap;
-	/* Protects curr_rate and frequency/voltage setting section */
 	struct mutex lock;
 	unsigned long curr_rate;
 	unsigned long curr_volt;
@@ -185,6 +198,9 @@ struct exynos5_dmc {
 	unsigned long load;
 	unsigned long total;
 	bool in_irq_mode;
+	bool keep_refresh;
+	bool cold;
+	struct delayed_work cold_work;
 };
 
 #define TIMING_FIELD(t_name, t_bit_beg, t_bit_end) \
@@ -385,8 +401,9 @@ static int exynos5_init_freq_table(struct exynos5_dmc *dmc,
  */
 static void exynos5_set_bypass_dram_timings(struct exynos5_dmc *dmc)
 {
-	writel(EXYNOS5_AREF_NORMAL,
-	       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGAREF);
+	if (!dmc->keep_refresh)
+		writel(EXYNOS5_AREF_NORMAL,
+		       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGAREF);
 
 	writel(dmc->bypass_timing_row,
 	       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGROW1);
@@ -425,8 +442,9 @@ static int exynos5_dram_change_timings(struct exynos5_dmc *dmc,
 	if (idx < 0)
 		return -EINVAL;
 
-	writel(EXYNOS5_AREF_NORMAL,
-	       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGAREF);
+	if (!dmc->keep_refresh)
+		writel(EXYNOS5_AREF_NORMAL,
+		       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGAREF);
 
 	writel(dmc->timing_row[idx],
 	       dmc->base_drexi0 + EXYNOS5_DREXI_TIMINGROW0);
@@ -669,6 +687,66 @@ static int exynos5_dmc_get_volt_freq(struct exynos5_dmc *dmc,
 	return 0;
 }
 
+static unsigned long exynos5_dmc_cold_volt(unsigned long volt, bool cold)
+{
+	if (!cold)
+		return volt;
+
+	return max(volt + COLD_VOLT, (unsigned long)COLD_VOLT_MIN);
+}
+
+static int exynos5_dmc_set_cold(struct exynos5_dmc *dmc, bool cold)
+{
+	struct dev_pm_opp *opp;
+	unsigned long volt;
+	int ret;
+
+	guard(mutex)(&dmc->lock);
+
+	opp = dev_pm_opp_find_freq_exact(dmc->dev, dmc->curr_rate, true);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	volt = dev_pm_opp_get_voltage(opp);
+	dev_pm_opp_put(opp);
+
+	volt = exynos5_dmc_cold_volt(volt, cold);
+
+	ret = regulator_set_voltage(dmc->vdd_mif, volt, volt);
+	if (ret)
+		return ret;
+
+	dmc->curr_volt = volt;
+	dmc->cold = cold;
+
+	return 0;
+}
+
+static void exynos5_dmc_cold_work(struct work_struct *work)
+{
+	struct exynos5_dmc *dmc = container_of(to_delayed_work(work),
+					       struct exynos5_dmc, cold_work);
+	struct thermal_zone_device *tz;
+	bool cold = dmc->cold;
+	int temp;
+
+	/* The margin stays while the temperature is unknown */
+	tz = thermal_zone_get_zone_by_name("cpu0-thermal");
+	if (!IS_ERR(tz) && !thermal_zone_get_temp(tz, &temp)) {
+		if (temp <= COLD_TEMP)
+			cold = true;
+		else if (temp >= COLD_TEMP_END)
+			cold = false;
+	}
+
+	if (cold != dmc->cold && exynos5_dmc_set_cold(dmc, cold))
+		dev_err(dmc->dev, "could not change the cold chip margin\n");
+
+	queue_delayed_work(system_freezable_power_efficient_wq,
+			   &dmc->cold_work,
+			   cold || dmc->cold ? COLD_POLL : COLD_POLL_WARM);
+}
+
 /**
  * exynos5_dmc_target() - Function responsible for changing frequency of DMC
  * @dev:	device for which the frequency is going to be changed
@@ -700,6 +778,7 @@ static int exynos5_dmc_target(struct device *dev, unsigned long *freq,
 
 	mutex_lock(&dmc->lock);
 
+	target_volt = exynos5_dmc_cold_volt(target_volt, dmc->cold);
 	ret = exynos5_dmc_change_freq_and_volt(dmc, target_rate, target_volt);
 
 	if (ret) {
@@ -1406,6 +1485,19 @@ static irqreturn_t dmc_irq_thread(int irq, void *priv)
 	return IRQ_HANDLED;
 }
 
+/* No request: the display driver owns the first page of both controllers */
+static void __iomem *exynos5_dmc_ioremap(struct platform_device *pdev, int i)
+{
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, i);
+	void __iomem *base;
+
+	if (!res)
+		return IOMEM_ERR_PTR(-EINVAL);
+
+	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	return base ?: IOMEM_ERR_PTR(-ENOMEM);
+}
+
 /**
  * exynos5_dmc_probe() - Probe function for the DMC driver
  * @pdev:	platform device for which the driver is going to be initialized
@@ -1433,11 +1525,13 @@ static int exynos5_dmc_probe(struct platform_device *pdev)
 	dmc->dev = dev;
 	platform_set_drvdata(pdev, dmc);
 
-	dmc->base_drexi0 = devm_platform_ioremap_resource(pdev, 0);
+	dmc->keep_refresh = of_device_is_compatible(np, "samsung,exynos5420-dmc");
+
+	dmc->base_drexi0 = exynos5_dmc_ioremap(pdev, 0);
 	if (IS_ERR(dmc->base_drexi0))
 		return PTR_ERR(dmc->base_drexi0);
 
-	dmc->base_drexi1 = devm_platform_ioremap_resource(pdev, 1);
+	dmc->base_drexi1 = exynos5_dmc_ioremap(pdev, 1);
 	if (IS_ERR(dmc->base_drexi1))
 		return PTR_ERR(dmc->base_drexi1);
 
@@ -1468,6 +1562,20 @@ static int exynos5_dmc_probe(struct platform_device *pdev)
 		goto remove_clocks;
 	}
 
+	if (dmc->keep_refresh) {
+		ret = devm_delayed_work_autocancel(dev, &dmc->cold_work,
+						   exynos5_dmc_cold_work);
+		if (ret)
+			goto remove_clocks;
+
+		/* Nobody knows how cold the chip is at boot */
+		ret = exynos5_dmc_set_cold(dmc, true);
+		if (ret) {
+			dev_err(dev, "couldn't set the memory voltage\n");
+			goto remove_clocks;
+		}
+	}
+
 	ret = exynos5_dmc_set_pause_on_switching(dmc);
 	if (ret) {
 		dev_warn(dev, "couldn't get access to PAUSE register\n");
@@ -1475,8 +1583,8 @@ static int exynos5_dmc_probe(struct platform_device *pdev)
 	}
 
 	/* There is two modes in which the driver works: polling or IRQ */
-	irq[0] = platform_get_irq_byname(pdev, "drex_0");
-	irq[1] = platform_get_irq_byname(pdev, "drex_1");
+	irq[0] = platform_get_irq_byname_optional(pdev, "drex_0");
+	irq[1] = platform_get_irq_byname_optional(pdev, "drex_1");
 	if (irq[0] > 0 && irq[1] > 0 && irqmode) {
 		ret = devm_request_threaded_irq(dev, irq[0], NULL,
 						dmc_irq_thread, IRQF_ONESHOT,
@@ -1518,6 +1626,13 @@ static int exynos5_dmc_probe(struct platform_device *pdev)
 		dmc->gov_data.upthreshold = 10;
 		dmc->gov_data.downdifferential = 5;
 
+		/*
+		 * The display alone takes a third of the memory bandwidth at
+		 * the highest clock of the Exynos5420 tablets.
+		 */
+		if (of_device_is_compatible(np, "samsung,exynos5420-dmc"))
+			dmc->gov_data.upthreshold = 70;
+
 		exynos5_dmc_df_profile.polling_ms = 100;
 	}
 
@@ -1532,6 +1647,10 @@ static int exynos5_dmc_probe(struct platform_device *pdev)
 
 	if (dmc->in_irq_mode)
 		exynos5_dmc_start_perf_events(dmc, PERF_COUNTER_START_VALUE);
+
+	if (dmc->cold)
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &dmc->cold_work, COLD_POLL);
 
 	dev_info(dev, "DMC initialized, in irq mode: %d\n", dmc->in_irq_mode);
 
@@ -1570,7 +1689,24 @@ static void exynos5_dmc_remove(struct platform_device *pdev)
 	clk_disable_unprepare(dmc->fout_bpll);
 }
 
+/* The boot loader expects the clock it has set itself */
+static void exynos5_dmc_shutdown(struct platform_device *pdev)
+{
+	struct exynos5_dmc *dmc = dev_get_drvdata(&pdev->dev);
+
+	devfreq_suspend_device(dmc->df);
+}
+
+/* System sleep resets the register; devfreq changes the clock only later */
+static int exynos5_dmc_resume(struct device *dev)
+{
+	return exynos5_dmc_set_pause_on_switching(dev_get_drvdata(dev));
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(exynos5_dmc_pm_ops, NULL, exynos5_dmc_resume);
+
 static const struct of_device_id exynos5_dmc_of_match[] = {
+	{ .compatible = "samsung,exynos5420-dmc", },
 	{ .compatible = "samsung,exynos5422-dmc", },
 	{ },
 };
@@ -1579,9 +1715,11 @@ MODULE_DEVICE_TABLE(of, exynos5_dmc_of_match);
 static struct platform_driver exynos5_dmc_platdrv = {
 	.probe	= exynos5_dmc_probe,
 	.remove = exynos5_dmc_remove,
+	.shutdown = exynos5_dmc_shutdown,
 	.driver = {
 		.name	= "exynos5-dmc",
 		.of_match_table = exynos5_dmc_of_match,
+		.pm = pm_sleep_ptr(&exynos5_dmc_pm_ops),
 	},
 };
 module_platform_driver(exynos5_dmc_platdrv);
