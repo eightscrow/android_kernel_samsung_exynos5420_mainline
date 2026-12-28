@@ -63,8 +63,19 @@ static inline void *kmap_high_get(const struct page *page)
 }
 #endif /* !ARCH_NEEDS_KMAP_HIGH_GET */
 
+/*
+ * Unmapping flushes the address, so on ARMv7 there is no old entry here. The
+ * new one only has to be visible to the page table walker.
+ */
 #define arch_kmap_local_post_map(vaddr, pteval)				\
-	local_flush_tlb_kernel_page(vaddr)
+do {									\
+	if (__LINUX_ARM_ARCH__ >= 7) {					\
+		dsb(ishst);						\
+		isb();							\
+	} else {							\
+		local_flush_tlb_kernel_page(vaddr);			\
+	}								\
+} while (0)
 
 #define arch_kmap_local_pre_unmap(vaddr)				\
 do {									\
