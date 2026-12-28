@@ -243,7 +243,16 @@ static int cs_swap_map(u32 mpidr)
 		cpu_logical_map(j) = tmp;
 		return 0;
 	}
-	return -ENOENT;
+
+	/*
+	 * A DT that lists only the A15 cores has no spare logical CPU: the
+	 * MPIDR hash then ignores the cluster number, so core 0 of both
+	 * clusters uses the same cpu_suspend() save slot.
+	 */
+	if (MPIDR_AFFINITY_LEVEL(mpidr, 0))
+		return -ENOENT;
+	cpu_logical_map(cpu) = mpidr;
+	return 0;
 }
 
 /* ---- switch helpers ---- */

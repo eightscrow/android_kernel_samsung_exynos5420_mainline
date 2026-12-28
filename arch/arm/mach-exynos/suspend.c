@@ -872,6 +872,11 @@ static int exynos_suspend_enter(suspend_state_t state)
 		return -EINVAL;
 	}
 
+	/* The secure firmware never wakes a sleep entered from the A15s */
+	if (soc_is_exynos5420() && firmware_ops->suspend &&
+	    !exynos5420_cs_suspend_enabled())
+		return -EPERM;
+
 	if (soc_is_exynos5420() && exynos5420_cs_suspend_enabled()) {
 		/*
 		 * syscore suspend already armed the central sequencer
