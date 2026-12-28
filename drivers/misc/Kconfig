@@ -660,6 +660,17 @@ source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
+config SENSORS_VFS61XX
+	tristate "Validity VFS61xx fingerprint sensor on a secure bus"
+	depends on ARCH_EXYNOS5 || COMPILE_TEST
+	depends on COMMON_CLK && DMA_ENGINE && GPIOLIB && OF_RESERVED_MEM
+	help
+	  Say Y or M here for the swipe sensor in the home key of the
+	  Samsung Galaxy Tab S. The secure world reads the sensor; the
+	  driver runs its power, clocks and interrupt.
+
+	  The module will be called vfs61xx.
+
 config MOBICORE_DRIVER
 	tristate "MobiCore secure world of the Exynos5420"
 	depends on ARCH_EXYNOS5 && NET
