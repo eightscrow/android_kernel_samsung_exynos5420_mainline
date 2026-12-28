@@ -8,35 +8,128 @@
 #include <linux/devm-helpers.h>
 #include <linux/extcon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 #include <linux/mfd/max77693.h>
 #include <linux/mfd/max77693-common.h>
 #include <linux/mfd/max77693-private.h>
 
 #define MAX77693_CHARGER_NAME				"max77693-charger"
+#define MAX77693_TEMP_POLL_MS				10000
+/* a register write that failed, usually from a busy I2C bus */
+#define MAX77693_RETRY_MS				1000
+#define MAX77693_MAX_RETRIES				5
+/* what every source and the battery take without a known temperature */
+#define MAX77693_FALLBACK_INPUT_UA			500000U
+#define MAX77693_FALLBACK_CHARGE_UA			480000U
+/* full from a computer takes up to three periods of ten hours */
+#define MAX77693_MAX_RESTARTS				3
+#define MAX77693_SWELLING_FLOAT_UV			4200000
+#define MAX77693_SWELLING_HIGH_RECHG_UV			4150000
+#define MAX77693_SWELLING_LOW_RECHG_UV			4050000
+/* Restart threshold of the charger, below the float voltage */
+#define MAX77693_RESTART_DROP_UV			100000
+
+/* Battery temperatures in 0.1 C that limit the charge, and that end the limit */
+#define MAX77693_OVERHEAT_STOP				550
+#define MAX77693_OVERHEAT_RESUME			500
+#define MAX77693_COLD_STOP				(-50)
+#define MAX77693_COLD_RESUME				0
+#define MAX77693_SWELLING_HIGH_START			450
+#define MAX77693_SWELLING_HIGH_END			400
+#define MAX77693_SWELLING_LOW_START			100
+#define MAX77693_SWELLING_LOW_END			150
+
+enum max77693_temp_state {
+	MAX77693_TEMP_NORMAL = 0,
+	MAX77693_TEMP_SWELLING_STOP,
+	MAX77693_TEMP_SWELLING_RECHG,
+	MAX77693_TEMP_OVERHEAT,
+	MAX77693_TEMP_COLD,
+};
+
+static const char *max77693_temp_state_name(enum max77693_temp_state state)
+{
+	switch (state) {
+	case MAX77693_TEMP_NORMAL:
+		return "normal";
+	case MAX77693_TEMP_SWELLING_STOP:
+		return "swelling-stop";
+	case MAX77693_TEMP_SWELLING_RECHG:
+		return "swelling-recharge";
+	case MAX77693_TEMP_OVERHEAT:
+		return "overheat";
+	case MAX77693_TEMP_COLD:
+		return "cold";
+	default:
+		return "unknown";
+	}
+}
+
+static bool max77693_temp_allows_charging(enum max77693_temp_state state)
+{
+	return state == MAX77693_TEMP_NORMAL ||
+	       state == MAX77693_TEMP_SWELLING_RECHG;
+}
 static const char *max77693_charger_model		= "MAX77693";
 static const char *max77693_charger_manufacturer	= "Maxim Integrated";
 
 struct max77693_properties {
 	u32 fast_charge_current_step;
+	u32 max_fast_charge_current;
 	u32 input_current_step;
+	int (*cv_to_reg)(u32 uvolt, unsigned int *data);
+	int (*reg_to_cv)(unsigned int data, u32 *uvolt);
 };
 
 struct max77693_charger {
 	struct device		*dev;
 	struct max77693_dev	*max77693;
 	struct power_supply	*charger;
+	struct power_supply_desc psy_desc;
 	const struct max77693_properties *props;
 
 	u32 constant_volt;
+	bool dt_constant_volt;
 	u32 min_system_volt;
 	u32 thermal_regulation_temp;
+	u32 fast_charge_timer;
+	u32 top_off_current;
 	u32 batttery_overcurrent;
 	u32 fast_charge_current;
 	u32 charge_input_threshold_volt;
+
+	u32 dcp_input_current;
+	u32 cdp_input_current;
+	u32 cdp_charge_current;
+	u32 sdp_input_current;
+	u32 sdp_charge_current;
+	u32 aca_input_current;
+	u32 aca_charge_current;
+	u32 slow_input_current;
+	u32 slow_charge_current;
+	u32 fast_input_current;
+	u32 fast_cable_charge_current;
+	u32 current_input_limit;
+	u32 cable_input_current;
+	u32 cable_charge_current;
+	u32 active_constant_volt;
+	bool cable_charging;
+	bool cable_otg;
+	unsigned int retries;
+	unsigned int expired_restarts;
+
+	struct mutex lock;
+	bool has_temp_supply;
+	struct power_supply *temp_psy;
+	struct delayed_work temp_work;
+	enum max77693_temp_state temp_state;
+	unsigned int temp_read_errors;
+	bool temp_fallback_active;
 
 	/* USB cable notifications */
 	struct {
@@ -46,14 +139,80 @@ struct max77693_charger {
 	} cable;
 };
 
+static int max77693_cv_to_reg(u32 uvolt, unsigned int *data)
+{
+	/*
+	 * 0x00 - 3.650 V
+	 * 0x01 - 3.675 V
+	 * ...
+	 * 0x1b - 4.325 V
+	 * 0x1c - 4.340 V
+	 * 0x1d - 4.350 V
+	 * 0x1e - 4.375 V
+	 * 0x1f - 4.400 V
+	 */
+	if (uvolt >= 3650000 && uvolt < 4340000)
+		*data = (uvolt - 3650000) / 25000;
+	else if (uvolt >= 4340000 && uvolt < 4350000)
+		*data = 0x1c;
+	else if (uvolt >= 4350000 && uvolt <= 4400000)
+		*data = 0x1d + (uvolt - 4350000) / 25000;
+	else
+		return -EINVAL;
+
+	return 0;
+}
+
+static int max77693_reg_to_cv(unsigned int data, u32 *uvolt)
+{
+	if (data <= 0x1b)
+		*uvolt = 3650000 + data * 25000;
+	else if (data == 0x1c)
+		*uvolt = 4340000;
+	else if (data <= 0x1f)
+		*uvolt = 4350000 + (data - 0x1d) * 25000;
+	else
+		return -EINVAL;
+
+	return 0;
+}
+
+static int max77888_cv_to_reg(u32 uvolt, unsigned int *data)
+{
+	/*
+	 * 0x00 - 3.725 V, 25 mV steps up to 0x1f - 4.500 V.
+	 * 0x13 - 4.200 V, 0x19 - 4.350 V.
+	 */
+	if (uvolt < 3725000 || uvolt > 4500000)
+		return -EINVAL;
+
+	*data = (uvolt - 3725000) / 25000;
+	return 0;
+}
+
+static int max77888_reg_to_cv(unsigned int data, u32 *uvolt)
+{
+	if (data > 0x1f)
+		return -EINVAL;
+
+	*uvolt = 3725000 + data * 25000;
+	return 0;
+}
+
 static const struct max77693_properties max77693_props = {
 	.fast_charge_current_step = 33300,	/* 33.3mA steps */
+	.max_fast_charge_current = 2100000,
 	.input_current_step = 20000,		/* 20mA steps */
+	.cv_to_reg = max77693_cv_to_reg,
+	.reg_to_cv = max77693_reg_to_cv,
 };
 
 static const struct max77693_properties max77888_props = {
 	.fast_charge_current_step = 40000,	/* 40mA steps */
+	.max_fast_charge_current = 2520000,
 	.input_current_step = 25000,		/* 25mA steps */
+	.cv_to_reg = max77888_cv_to_reg,
+	.reg_to_cv = max77888_reg_to_cv,
 };
 
 static int max77693_get_charger_state(struct regmap *regmap, int *val)
@@ -268,14 +427,37 @@ static int max77693_get_fast_charge_current(struct max77693_charger *chg, int *v
 	return 0;
 }
 
+static int max77693_get_constant_volt(struct max77693_charger *chg, int *val)
+{
+	unsigned int data;
+	u32 uvolt;
+	int ret;
+
+	ret = regmap_read(chg->max77693->regmap, MAX77693_CHG_REG_CHG_CNFG_04, &data);
+	if (ret < 0)
+		return ret;
+
+	data &= CHG_CNFG_04_CHGCVPRM_MASK;
+	data >>= CHG_CNFG_04_CHGCVPRM_SHIFT;
+
+	ret = chg->props->reg_to_cv(data, &uvolt);
+	if (ret)
+		return ret;
+
+	*val = uvolt;
+	return 0;
+}
+
 static enum power_supply_property max77693_charger_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
@@ -290,13 +472,22 @@ static int max77693_charger_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		ret = max77693_get_charger_state(regmap, &val->intval);
+		if (chg->cable_charging &&
+		    !max77693_temp_allows_charging(chg->temp_state))
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		else
+			ret = max77693_get_charger_state(regmap, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		ret = max77693_get_charge_type(regmap, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
-		ret = max77693_get_battery_health(regmap, &val->intval);
+		if (chg->temp_state == MAX77693_TEMP_OVERHEAT)
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (chg->temp_state == MAX77693_TEMP_COLD)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
+		else
+			ret = max77693_get_battery_health(regmap, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		ret = max77693_get_present(regmap, &val->intval);
@@ -304,11 +495,18 @@ static int max77693_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = max77693_get_online(regmap, &val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		/* what the cable allows, not what is drawn now */
+		val->intval = chg->cable_charging ? chg->cable_input_current : 0;
+		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = max77693_get_input_current_limit(chg, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		ret = max77693_get_fast_charge_current(chg, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		ret = max77693_get_constant_volt(chg, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = max77693_charger_model;
@@ -518,26 +716,18 @@ static int max77693_set_constant_volt(struct max77693_charger *chg,
 		unsigned int uvolt)
 {
 	unsigned int data;
+	int ret;
 
-	/*
-	 * 0x00 - 3.650 V
-	 * 0x01 - 3.675 V
-	 * ...
-	 * 0x1b - 4.325 V
-	 * 0x1c - 4.340 V
-	 * 0x1d - 4.350 V
-	 * 0x1e - 4.375 V
-	 * 0x1f - 4.400 V
-	 */
-	if (uvolt >= 3650000 && uvolt < 4340000)
-		data = (uvolt - 3650000) / 25000;
-	else if (uvolt >= 4340000 && uvolt < 4350000)
-		data = 0x1c;
-	else if (uvolt >= 4350000 && uvolt <= 4400000)
-		data = 0x1d + (uvolt - 4350000) / 25000;
-	else {
-		dev_err(chg->dev, "Wrong value for charging constant voltage\n");
+	if (uvolt > 4400000 && (!chg->dt_constant_volt || uvolt > chg->constant_volt)) {
+		dev_err(chg->dev, "Refusing charging constant voltage above 4.4 V: %u\n",
+			uvolt);
 		return -EINVAL;
+	}
+
+	ret = chg->props->cv_to_reg(uvolt, &data);
+	if (ret) {
+		dev_err(chg->dev, "Wrong value for charging constant voltage\n");
+		return ret;
 	}
 
 	data <<= CHG_CNFG_04_CHGCVPRM_SHIFT;
@@ -649,7 +839,7 @@ static int max77693_set_fast_charge_current(struct max77693_charger *chg,
 {
 	unsigned int data;
 
-	if (uamp > 2100000) {
+	if (uamp > chg->props->max_fast_charge_current) {
 		dev_err(chg->dev, "Wrong value for fast charge current\n");
 		return -EINVAL;
 	}
@@ -694,19 +884,234 @@ static int max77693_set_charge_input_threshold_volt(struct max77693_charger *chg
 			CHG_CNFG_12_VCHGINREG_MASK, data);
 }
 
-static int max77693_set_charging(struct max77693_charger *chg, bool enable)
+static int max77693_set_buck_and_charging(struct max77693_charger *chg,
+					  bool buck_enable, bool chg_enable)
 {
-	unsigned int data;
+	unsigned int data = 0;
 
-	if (enable)
-		data = CHG_CNFG_00_CHG_MASK | CHG_CNFG_00_BUCK_MASK;
-	else
-		data = ~(CHG_CNFG_00_CHG_MASK | CHG_CNFG_00_BUCK_MASK);
+	if (buck_enable)
+		data |= CHG_CNFG_00_BUCK_MASK;
+	if (chg_enable)
+		data |= CHG_CNFG_00_CHG_MASK;
 
 	return regmap_update_bits(chg->max77693->regmap,
 			MAX77693_CHG_REG_CHG_CNFG_00,
 			CHG_CNFG_00_CHG_MASK | CHG_CNFG_00_BUCK_MASK,
 			data);
+}
+
+static int max77693_apply_current_limits(struct max77693_charger *chg,
+					 unsigned int input_current,
+					 unsigned int charge_current)
+{
+	int ret;
+
+	if (input_current >= chg->current_input_limit) {
+		ret = max77693_set_fast_charge_current(chg, charge_current);
+		if (ret) {
+			dev_err(chg->dev, "failed to set charge current (%d)\n", ret);
+			return ret;
+		}
+		ret = max77693_set_input_current_limit(chg, input_current);
+		if (ret) {
+			dev_err(chg->dev, "failed to set input current (%d)\n", ret);
+			return ret;
+		}
+	} else {
+		ret = max77693_set_input_current_limit(chg, input_current);
+		if (ret) {
+			dev_err(chg->dev, "failed to set input current (%d)\n", ret);
+			return ret;
+		}
+		ret = max77693_set_fast_charge_current(chg, charge_current);
+		if (ret) {
+			dev_err(chg->dev, "failed to set charge current (%d)\n", ret);
+			return ret;
+		}
+	}
+
+	chg->current_input_limit = input_current;
+	return 0;
+}
+
+/* The limits of the cable, lower while the battery temperature is unknown */
+static int max77693_apply_cable_limits(struct max77693_charger *chg)
+{
+	unsigned int input_current = chg->cable_input_current;
+	unsigned int charge_current = chg->cable_charge_current;
+
+	if (chg->temp_fallback_active) {
+		input_current = min(input_current,
+				    MAX77693_FALLBACK_INPUT_UA);
+		charge_current = min(charge_current,
+				     MAX77693_FALLBACK_CHARGE_UA);
+	}
+
+	return max77693_apply_current_limits(chg, input_current,
+					     charge_current);
+}
+
+/* Charge only when every limit has reached the chip */
+static int max77693_enable_charging(struct max77693_charger *chg,
+				    u32 constant_volt)
+{
+	int ret = 0;
+
+	if (chg->active_constant_volt != constant_volt) {
+		ret = max77693_set_constant_volt(chg, constant_volt);
+		if (!ret)
+			chg->active_constant_volt = constant_volt;
+	}
+	if (!ret)
+		ret = max77693_apply_cable_limits(chg);
+	if (ret) {
+		max77693_set_buck_and_charging(chg, true, false);
+		return ret;
+	}
+
+	return max77693_set_buck_and_charging(chg, true, true);
+}
+
+/*
+ * The fuel gauge that reports the battery temperature lists this charger
+ * as its supplier, so it registers only after the charger does. Look it
+ * up when it is first needed instead of deferring the charger probe.
+ */
+static struct power_supply *max77693_temp_psy(struct max77693_charger *chg)
+{
+	struct power_supply *psy;
+
+	if (chg->temp_psy || !chg->has_temp_supply)
+		return chg->temp_psy;
+
+	psy = power_supply_get_by_reference(dev_fwnode(chg->dev),
+					    "maxim,temperature-supply");
+	if (IS_ERR_OR_NULL(psy))
+		return NULL;
+
+	chg->temp_psy = psy;
+	return psy;
+}
+
+static void max77693_put_temp_psy(void *data)
+{
+	struct max77693_charger *chg = data;
+
+	if (chg->temp_psy)
+		power_supply_put(chg->temp_psy);
+}
+
+/*
+ * After the fast charge timer expired the charger stays off until its mode
+ * is written again. Do that once the battery has dropped as far as for a
+ * restart after a finished charge. A weak source needs more than one period,
+ * a battery that is not full after all of them does not get another one until
+ * the cable is out.
+ */
+static void max77693_restart_expired(struct max77693_charger *chg, int vbat)
+{
+	unsigned int data;
+
+	if (regmap_read(chg->max77693->regmap, MAX77693_CHG_REG_CHG_DETAILS_01,
+			&data))
+		return;
+
+	data = (data & CHG_DETAILS_01_CHG_MASK) >> CHG_DETAILS_01_CHG_SHIFT;
+	if (data == MAX77693_CHARGING_DONE)
+		chg->expired_restarts = 0;
+	if (data != MAX77693_CHARGING_TIMER_EXPIRED ||
+	    vbat >= chg->active_constant_volt - MAX77693_RESTART_DROP_UV ||
+	    chg->expired_restarts >= MAX77693_MAX_RESTARTS)
+		return;
+
+	chg->expired_restarts++;
+	dev_info(chg->dev, "charge timer expired, charging again at %d uV\n",
+		 vbat);
+	max77693_set_buck_and_charging(chg, true, false);
+}
+
+static int max77693_temp_eval_locked(struct max77693_charger *chg)
+{
+	union power_supply_propval temp_val, vbat_val;
+	enum max77693_temp_state old = chg->temp_state;
+	enum max77693_temp_state next;
+	struct power_supply *temp_psy;
+	int temp, vbat = 0;
+	bool vbat_ok;
+	u32 target_cv;
+	int ret;
+
+	temp_psy = max77693_temp_psy(chg);
+	ret = temp_psy ? power_supply_get_property(temp_psy,
+						   POWER_SUPPLY_PROP_TEMP,
+						   &temp_val) : -ENODEV;
+	if (ret) {
+		if (++chg->temp_read_errors == 3) {
+			dev_warn(chg->dev,
+				 "failed to read battery temperature 3 times, limiting charge current\n");
+			chg->temp_fallback_active = true;
+		}
+		if (!max77693_temp_allows_charging(chg->temp_state))
+			return max77693_set_buck_and_charging(chg, true, false);
+		return max77693_enable_charging(chg, chg->active_constant_volt);
+	}
+
+	chg->temp_read_errors = 0;
+	chg->temp_fallback_active = false;
+
+	temp = temp_val.intval;
+	vbat_ok = !power_supply_get_property(temp_psy,
+					     POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					     &vbat_val);
+	if (vbat_ok)
+		vbat = vbat_val.intval;
+
+	if (temp >= MAX77693_OVERHEAT_STOP ||
+	    (old == MAX77693_TEMP_OVERHEAT && temp >= MAX77693_OVERHEAT_RESUME)) {
+		next = MAX77693_TEMP_OVERHEAT;
+	} else if (temp <= MAX77693_COLD_STOP ||
+		   (old == MAX77693_TEMP_COLD && temp <= MAX77693_COLD_RESUME)) {
+		next = MAX77693_TEMP_COLD;
+	} else if (temp >= MAX77693_SWELLING_HIGH_START || temp <= MAX77693_SWELLING_LOW_START ||
+		   ((old == MAX77693_TEMP_SWELLING_STOP ||
+		     old == MAX77693_TEMP_SWELLING_RECHG) &&
+		    (temp < MAX77693_SWELLING_LOW_END || temp > MAX77693_SWELLING_HIGH_END))) {
+		if (old == MAX77693_TEMP_SWELLING_RECHG) {
+			next = MAX77693_TEMP_SWELLING_RECHG;
+		} else if (old == MAX77693_TEMP_SWELLING_STOP && vbat_ok) {
+			int rechg_uv = (temp <= MAX77693_SWELLING_LOW_END) ?
+				MAX77693_SWELLING_LOW_RECHG_UV :
+				MAX77693_SWELLING_HIGH_RECHG_UV;
+			next = (vbat < rechg_uv) ?
+				MAX77693_TEMP_SWELLING_RECHG :
+				MAX77693_TEMP_SWELLING_STOP;
+		} else {
+			next = MAX77693_TEMP_SWELLING_STOP;
+		}
+	} else {
+		next = MAX77693_TEMP_NORMAL;
+	}
+
+	target_cv = (next == MAX77693_TEMP_SWELLING_RECHG) ?
+		MAX77693_SWELLING_FLOAT_UV : chg->constant_volt;
+	chg->temp_state = next;
+	if (max77693_temp_allows_charging(next)) {
+		if (vbat_ok)
+			max77693_restart_expired(chg, vbat);
+		ret = max77693_enable_charging(chg, target_cv);
+	} else {
+		ret = max77693_set_buck_and_charging(chg, true, false);
+	}
+
+	if (next != old) {
+		dev_info(chg->dev,
+			 "battery temperature state: %s -> %s (temp=%d dC, vbat=%d uV)\n",
+			 max77693_temp_state_name(old),
+			 max77693_temp_state_name(next), temp, vbat);
+		power_supply_changed(chg->charger);
+	}
+
+	return ret;
 }
 
 static int max77693_set_otg(struct max77693_charger *chg, bool enable)
@@ -727,15 +1132,104 @@ static int max77693_set_otg(struct max77693_charger *chg, bool enable)
 			data);
 }
 
+static int max77693_start_charging(struct max77693_charger *chg)
+{
+	int ret;
+
+	/* never feed the port and charge from it at the same time */
+	ret = max77693_set_otg(chg, false);
+	if (ret) {
+		max77693_set_buck_and_charging(chg, true, false);
+		return ret;
+	}
+
+	if (chg->has_temp_supply)
+		return max77693_temp_eval_locked(chg);
+
+	return max77693_enable_charging(chg, chg->constant_volt);
+}
+
+static int max77693_stop_charging(struct max77693_charger *chg)
+{
+	int ret, err;
+
+	ret = max77693_set_buck_and_charging(chg, false, false);
+
+	if (chg->temp_state != MAX77693_TEMP_NORMAL) {
+		dev_info(chg->dev, "battery temperature state: %s -> normal (cable removed)\n",
+			 max77693_temp_state_name(chg->temp_state));
+		chg->temp_state = MAX77693_TEMP_NORMAL;
+	}
+	chg->temp_read_errors = 0;
+	chg->temp_fallback_active = false;
+	chg->expired_restarts = 0;
+
+	err = max77693_apply_cable_limits(chg);
+	if (!ret)
+		ret = err;
+
+	/* host mode only once charging is off */
+	err = max77693_set_otg(chg, chg->cable_otg && !ret);
+	return ret ?: err;
+}
+
+/*
+ * Bring the chip to the state of the cable. Runs after each cable event and,
+ * as long as the cable charges or a write has failed, again from temp_work.
+ */
+static void max77693_update_locked(struct max77693_charger *chg)
+{
+	unsigned int delay = 0;
+	int ret;
+
+	ret = chg->cable_charging ? max77693_start_charging(chg) :
+				    max77693_stop_charging(chg);
+	if (ret) {
+		dev_err_ratelimited(chg->dev, "failed to update charging (%d)\n",
+				    ret);
+		/* without a cable nothing charges: do not try for ever */
+		if (chg->cable_charging || chg->retries < MAX77693_MAX_RETRIES)
+			delay = MAX77693_RETRY_MS;
+		chg->retries++;
+	} else {
+		chg->retries = 0;
+		if (chg->cable_charging && chg->has_temp_supply)
+			delay = MAX77693_TEMP_POLL_MS;
+	}
+
+	if (delay)
+		mod_delayed_work(system_freezable_wq, &chg->temp_work,
+				 msecs_to_jiffies(delay));
+	else
+		cancel_delayed_work(&chg->temp_work);
+
+	/* The battery temperature is watched only while the system runs */
+	if (chg->cable_charging || delay)
+		pm_stay_awake(chg->dev);
+	else
+		pm_relax(chg->dev);
+}
+
+static void max77693_temp_work(struct work_struct *work)
+{
+	struct max77693_charger *chg = container_of(work, struct max77693_charger,
+						    temp_work.work);
+
+	mutex_lock(&chg->lock);
+	if (chg->cable_charging || chg->retries)
+		max77693_update_locked(chg);
+	mutex_unlock(&chg->lock);
+}
+
 static void max77693_charger_extcon_work(struct work_struct *work)
 {
 	struct max77693_charger *chg = container_of(work, struct max77693_charger,
 						  cable.work);
 	struct extcon_dev *edev = chg->cable.edev;
 	bool set_charging, set_otg;
-	unsigned int input_current;
+	unsigned int input_current, charge_current;
+	enum power_supply_type psy_type = POWER_SUPPLY_TYPE_USB;
 	int connector, state;
-	int ret;
 
 	for (connector = EXTCON_USB_HOST; connector <= EXTCON_CHG_USB_PD;
 	     connector++) {
@@ -746,61 +1240,81 @@ static void max77693_charger_extcon_work(struct work_struct *work)
 
 	switch (connector) {
 	case EXTCON_CHG_USB_SDP:
-	case EXTCON_CHG_USB_CDP:
-	case EXTCON_CHG_USB_SLOW:
-		input_current = 500000; /* 500 mA */
+		input_current = chg->sdp_input_current;
+		charge_current = chg->sdp_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB;
 		set_charging = true;
 		set_otg = false;
-
-		dev_info(chg->dev, "slow charging. connector type: %d\n",
-			 connector);
+		break;
+	case EXTCON_CHG_USB_CDP:
+		input_current = chg->cdp_input_current;
+		charge_current = chg->cdp_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB_CDP;
+		set_charging = true;
+		set_otg = false;
+		break;
+	case EXTCON_CHG_USB_SLOW:
+		input_current = chg->slow_input_current;
+		charge_current = chg->slow_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB;
+		set_charging = true;
+		set_otg = false;
+		break;
+	case EXTCON_CHG_USB_ACA:
+		input_current = chg->aca_input_current;
+		charge_current = chg->aca_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB_ACA;
+		set_charging = true;
+		set_otg = false;
+		break;
+	case EXTCON_CHG_USB_FAST:
+		input_current = chg->fast_input_current;
+		charge_current = chg->fast_cable_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB_DCP;
+		set_charging = true;
+		set_otg = false;
 		break;
 	case EXTCON_CHG_USB_DCP:
-	case EXTCON_CHG_USB_ACA:
-	case EXTCON_CHG_USB_FAST:
 	case EXTCON_CHG_USB_PD:
-		input_current = chg->fast_charge_current;
+		input_current = chg->dcp_input_current;
+		charge_current = chg->fast_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB_DCP;
 		set_charging = true;
 		set_otg = false;
-
-		dev_info(chg->dev, "fast charging. connector type: %d\n",
-			 connector);
 		break;
 	case EXTCON_USB_HOST:
 		input_current = 500000; /* 500 mA */
+		charge_current = chg->sdp_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB;
 		set_charging = false;
 		set_otg = true;
-
-		dev_info(chg->dev, "USB host. connector type: %d\n",
-			 connector);
 		break;
 	default:
 		input_current = 500000; /* 500 mA */
+		charge_current = chg->sdp_charge_current;
+		psy_type = POWER_SUPPLY_TYPE_USB;
 		set_charging = false;
 		set_otg = false;
-
-		dev_info(chg->dev, "not charging. connector type: %d\n",
-			 connector);
 		break;
 	}
 
-	ret = max77693_set_input_current_limit(chg, input_current);
-	if (ret) {
-		dev_err(chg->dev, "failed to set input current (%d)\n", ret);
-		goto out;
-	}
+	dev_dbg(chg->dev, "cable update: connector=%d input=%u uA charge=%u uA chg=%d otg=%d\n",
+		 connector, input_current, charge_current, set_charging, set_otg);
 
-	ret = max77693_set_charging(chg, set_charging);
-	if (ret) {
-		dev_err(chg->dev, "failed to set charging (%d)\n", ret);
-		goto out;
-	}
+	mutex_lock(&chg->lock);
 
-	ret = max77693_set_otg(chg, set_otg);
-	if (ret)
-		dev_err(chg->dev, "failed to set OTG (%d)\n", ret);
+	chg->psy_desc.type = psy_type;
+	/* the full current only after a first good temperature */
+	if (set_charging && !chg->cable_charging)
+		chg->temp_fallback_active = chg->has_temp_supply;
+	chg->cable_charging = set_charging;
+	chg->cable_otg = set_otg;
+	chg->cable_input_current = input_current;
+	chg->cable_charge_current = charge_current;
+	chg->retries = 0;
+	max77693_update_locked(chg);
 
-out:
+	mutex_unlock(&chg->lock);
 	power_supply_changed(chg->charger);
 }
 
@@ -810,7 +1324,7 @@ static int max77693_charger_extcon_notifier(struct notifier_block *nb,
 	struct max77693_charger *chg = container_of(nb, struct max77693_charger,
 						    cable.nb);
 
-	schedule_work(&chg->cable.work);
+	queue_work(system_freezable_wq, &chg->cable.work);
 
 	return NOTIFY_OK;
 }
@@ -833,12 +1347,21 @@ static int max77693_reg_init(struct max77693_charger *chg)
 		return ret;
 	}
 
-	ret = max77693_set_fast_charge_timer(chg, DEFAULT_FAST_CHARGE_TIMER);
+	ret = max77693_set_fast_charge_timer(chg, chg->fast_charge_timer);
 	if (ret)
 		return ret;
 
-	ret = max77693_set_top_off_threshold_current(chg,
-			DEFAULT_TOP_OFF_THRESHOLD_CURRENT);
+	/*
+	 * Let the charger start again 100 mV below the float voltage. The
+	 * vendor kernel and the recovery turn this off, and the chip keeps it.
+	 */
+	ret = regmap_update_bits(chg->max77693->regmap,
+				 MAX77693_CHG_REG_CHG_CNFG_01,
+				 CHG_CNFG_01_CHGRSTRT_MASK, 0);
+	if (ret)
+		return ret;
+
+	ret = max77693_set_top_off_threshold_current(chg, chg->top_off_current);
 	if (ret)
 		return ret;
 
@@ -849,6 +1372,7 @@ static int max77693_reg_init(struct max77693_charger *chg)
 	ret = max77693_set_constant_volt(chg, chg->constant_volt);
 	if (ret)
 		return ret;
+	chg->active_constant_volt = chg->constant_volt;
 
 	ret = max77693_set_min_system_volt(chg, chg->min_system_volt);
 	if (ret)
@@ -871,6 +1395,7 @@ static int max77693_reg_init(struct max77693_charger *chg)
 				DEFAULT_FAST_CHARGE_CURRENT);
 	if (ret)
 		return ret;
+	chg->current_input_limit = DEFAULT_FAST_CHARGE_CURRENT;
 
 	return max77693_set_charge_input_threshold_volt(chg,
 			chg->charge_input_threshold_volt);
@@ -912,6 +1437,8 @@ static int max77693_dt_init(struct device *dev, struct max77693_charger *chg)
 	if (of_property_read_u32(np, "maxim,constant-microvolt",
 			&chg->constant_volt))
 		chg->constant_volt = DEFAULT_CONSTANT_VOLT;
+	else
+		chg->dt_constant_volt = true;
 
 	if (of_property_read_u32(np, "maxim,min-system-microvolt",
 			&chg->min_system_volt))
@@ -920,6 +1447,14 @@ static int max77693_dt_init(struct device *dev, struct max77693_charger *chg)
 	if (of_property_read_u32(np, "maxim,thermal-regulation-celsius",
 			&chg->thermal_regulation_temp))
 		chg->thermal_regulation_temp = DEFAULT_THERMAL_REGULATION_TEMP;
+
+	if (of_property_read_u32(np, "maxim,fast-charge-timer-hours",
+			&chg->fast_charge_timer))
+		chg->fast_charge_timer = DEFAULT_FAST_CHARGE_TIMER;
+
+	if (of_property_read_u32(np, "maxim,top-off-current-microamp",
+			&chg->top_off_current))
+		chg->top_off_current = DEFAULT_TOP_OFF_THRESHOLD_CURRENT;
 
 	if (of_property_read_u32(np, "maxim,battery-overcurrent-microamp",
 			&chg->batttery_overcurrent))
@@ -937,6 +1472,45 @@ static int max77693_dt_init(struct device *dev, struct max77693_charger *chg)
 		chg->fast_charge_current =
 			battery_info->constant_charge_current_max_ua;
 
+	if (of_property_read_u32(np, "maxim,dcp-input-current-microamp",
+			&chg->dcp_input_current))
+		chg->dcp_input_current = chg->fast_charge_current;
+
+	if (of_property_read_u32(np, "maxim,cdp-input-current-microamp",
+			&chg->cdp_input_current))
+		chg->cdp_input_current = 500000;
+	if (of_property_read_u32(np, "maxim,cdp-charge-current-microamp",
+			&chg->cdp_charge_current))
+		chg->cdp_charge_current = chg->fast_charge_current;
+
+	if (of_property_read_u32(np, "maxim,sdp-input-current-microamp",
+			&chg->sdp_input_current))
+		chg->sdp_input_current = 500000;
+	if (of_property_read_u32(np, "maxim,sdp-charge-current-microamp",
+			&chg->sdp_charge_current))
+		chg->sdp_charge_current = chg->fast_charge_current;
+
+	if (of_property_read_u32(np, "maxim,aca-input-current-microamp",
+			&chg->aca_input_current))
+		chg->aca_input_current = chg->fast_charge_current;
+	if (of_property_read_u32(np, "maxim,aca-charge-current-microamp",
+			&chg->aca_charge_current))
+		chg->aca_charge_current = chg->fast_charge_current;
+
+	if (of_property_read_u32(np, "maxim,slow-input-current-microamp",
+			&chg->slow_input_current))
+		chg->slow_input_current = 500000;
+	if (of_property_read_u32(np, "maxim,slow-charge-current-microamp",
+			&chg->slow_charge_current))
+		chg->slow_charge_current = chg->fast_charge_current;
+
+	if (of_property_read_u32(np, "maxim,fast-input-current-microamp",
+			&chg->fast_input_current))
+		chg->fast_input_current = chg->fast_charge_current;
+	if (of_property_read_u32(np, "maxim,fast-charge-current-microamp",
+			&chg->fast_cable_charge_current))
+		chg->fast_cable_charge_current = chg->fast_charge_current;
+
 	chg->props = of_device_get_match_data(chg->dev);
 
 	return 0;
@@ -944,7 +1518,19 @@ static int max77693_dt_init(struct device *dev, struct max77693_charger *chg)
 #else /* CONFIG_OF */
 static int max77693_dt_init(struct device *dev, struct max77693_charger *chg)
 {
+	chg->top_off_current = DEFAULT_TOP_OFF_THRESHOLD_CURRENT;
 	chg->fast_charge_current = DEFAULT_FAST_CHARGE_CURRENT;
+	chg->dcp_input_current = chg->fast_charge_current;
+	chg->cdp_input_current = 500000;
+	chg->cdp_charge_current = chg->fast_charge_current;
+	chg->sdp_input_current = 500000;
+	chg->sdp_charge_current = chg->fast_charge_current;
+	chg->aca_input_current = chg->fast_charge_current;
+	chg->aca_charge_current = chg->fast_charge_current;
+	chg->slow_input_current = 500000;
+	chg->slow_charge_current = chg->fast_charge_current;
+	chg->fast_input_current = chg->fast_charge_current;
+	chg->fast_cable_charge_current = chg->fast_charge_current;
 
 	chg->props = &max77693_props;
 
@@ -966,12 +1552,22 @@ static int max77693_charger_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, chg);
 	chg->dev = &pdev->dev;
 	chg->max77693 = max77693;
+	chg->props = of_device_get_match_data(&pdev->dev) ?: &max77693_props;
+	mutex_init(&chg->lock);
+
+	chg->has_temp_supply = of_property_present(pdev->dev.of_node,
+						   "maxim,temperature-supply");
+
+	ret = devm_add_action_or_reset(&pdev->dev, max77693_put_temp_psy, chg);
+	if (ret)
+		return ret;
 
 	psy_cfg.drv_data = chg;
 	psy_cfg.fwnode = dev_fwnode(&pdev->dev);
 
+	chg->psy_desc = max77693_charger_desc;
 	chg->charger = devm_power_supply_register(&pdev->dev,
-						  &max77693_charger_desc,
+						  &chg->psy_desc,
 						  &psy_cfg);
 	if (IS_ERR(chg->charger))
 		return dev_err_probe(&pdev->dev, PTR_ERR(chg->charger),
@@ -982,6 +1578,15 @@ static int max77693_charger_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = max77693_reg_init(chg);
+	if (ret)
+		return ret;
+
+	ret = devm_device_init_wakeup(&pdev->dev);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(&pdev->dev, &chg->temp_work,
+					  max77693_temp_work);
 	if (ret)
 		return ret;
 
@@ -1003,6 +1608,8 @@ static int max77693_charger_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "failed: register extcon notifier\n");
 			return ret;
 		}
+
+		queue_work(system_freezable_wq, &chg->cable.work);
 	}
 
 	ret = device_create_file(&pdev->dev, &dev_attr_fast_charge_timer);

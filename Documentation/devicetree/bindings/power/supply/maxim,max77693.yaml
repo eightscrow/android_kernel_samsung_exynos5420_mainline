@@ -58,6 +58,20 @@ properties:
     enum: [70, 85, 100, 115]
     default: 100
 
+  maxim,fast-charge-timer-hours:
+    description: |
+      Time in hours after which the charger stops a fast charge that did
+      not finish. 0 turns the timer off.
+    enum: [0, 4, 6, 8, 10, 12, 14, 16]
+    default: 4
+
+  maxim,top-off-current-microamp:
+    description: |
+      Charge current at the float voltage below which the charge ends,
+      after the top-off time.
+    enum: [100000, 125000, 150000, 175000, 200000, 250000, 300000, 350000]
+    default: 150000
+
   maxim,battery-overcurrent-microamp:
     description: |
       Overcurrent protection threshold in uA (current from battery to
