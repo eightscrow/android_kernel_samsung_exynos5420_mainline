@@ -992,4 +992,15 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_CHAGALL_DT2W
+	tristate "Samsung Galaxy Tab S double-tap wake handler"
+	depends on INPUT
+	help
+	  Say Y or M here to build a passive input handler that detects
+	  single-finger double taps on the touchscreen while armed and
+	  emits KEY_WAKEUP on a virtual input device.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called chagall-dt2w.
+
 endif
