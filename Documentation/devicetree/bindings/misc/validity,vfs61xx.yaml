@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (C) 2026 eightscrow
+# Board wiring: exynos5420-chagall-common.dtsi.
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/validity,vfs61xx.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Validity VFS61xx fingerprint sensor
+
+maintainers:
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
+
+description:
+  The sensor is on an SPI bus controlled by secure firmware. The operating
+  system supplies the clocks, DMA channels, pins and reserved buffer for
+  that bus and handles the sensor power, reset and data-ready signals.
+
+properties:
+  compatible:
+    const: validity,vfs61xx
+
+  clocks:
+    items:
+      - description: SPI controller clock
+      - description: SPI serial clock
+
+  clock-names:
+    items:
+      - const: spi
+      - const: spi_busclk0
+
+  dmas:
+    items:
+      - description: SPI transmit channel
+      - description: SPI receive channel
+
+  dma-names:
+    items:
+      - const: tx
+      - const: rx
+
+  memory-region:
+    maxItems: 1
+    description: Reserved buffer shared with secure firmware.
+
+  pinctrl-names:
+    items:
+      - const: active
+      - const: idle
+
+  pinctrl-0: true
+  pinctrl-1: true
+
+  cs-gpios:
+    maxItems: 1
+    description: SPI chip select.
+
+  data-ready-gpios:
+    maxItems: 1
+    description: Active-low data-ready output from the sensor.
+
+  sleep-gpios:
+    maxItems: 1
+    description: Sensor sleep and reset input.
+
+  vdd1v8-gpios:
+    maxItems: 1
+    description: Enable signal for the sensor 1.8 V rail.
+
+  vdd3v3-gpios:
+    maxItems: 1
+    description: Enable signal for the sensor 3.3 V rail.
+
+required:
+  - compatible
+  - clocks
+  - clock-names
+  - dmas
+  - dma-names
+  - memory-region
+  - pinctrl-names
+  - pinctrl-0
+  - pinctrl-1
+  - cs-gpios
+  - data-ready-gpios
+  - sleep-gpios
+  - vdd1v8-gpios
+  - vdd3v3-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/exynos5420.h>
+    #include <dt-bindings/gpio/gpio.h>
+
+    fingerprint {
+        compatible = "validity,vfs61xx";
+        clocks = <&clock CLK_SPI1>, <&clock CLK_SCLK_SPI1>;
+        clock-names = "spi", "spi_busclk0";
+        dmas = <&pdma1 5>, <&pdma1 4>;
+        dma-names = "tx", "rx";
+        memory-region = <&fingerprint_buffer>;
+        pinctrl-names = "active", "idle";
+        pinctrl-0 = <&spi1_bus>;
+        pinctrl-1 = <&spi1_idle_out &spi1_idle_in>;
+        cs-gpios = <&gpa2 5 GPIO_ACTIVE_LOW>;
+        data-ready-gpios = <&gpx0 7 GPIO_ACTIVE_LOW>;
+        sleep-gpios = <&gpy7 6 GPIO_ACTIVE_HIGH>;
+        vdd1v8-gpios = <&gpy7 5 GPIO_ACTIVE_HIGH>;
+        vdd3v3-gpios = <&gpy7 4 GPIO_ACTIVE_HIGH>;
+    };

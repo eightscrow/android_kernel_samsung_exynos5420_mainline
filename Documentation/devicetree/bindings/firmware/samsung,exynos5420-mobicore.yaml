@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (C) 2026 eightscrow
+# Interrupt wiring: exynos5420-chagall-common.dtsi.
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/firmware/samsung,exynos5420-mobicore.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Trustonic MobiCore secure firmware
+
+maintainers:
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
+
+description:
+  The secure firmware runs in the TrustZone secure world and uses an
+  interrupt to notify the normal world of pending events.
+
+properties:
+  compatible:
+    const: samsung,exynos5420-mobicore
+
+  interrupts:
+    maxItems: 1
+    description: Secure world notification interrupt.
+
+required:
+  - compatible
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    mobicore {
+        compatible = "samsung,exynos5420-mobicore";
+        interrupts = <GIC_SPI 223 IRQ_TYPE_EDGE_RISING>;
+    };

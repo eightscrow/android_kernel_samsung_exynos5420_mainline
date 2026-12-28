@@ -9,6 +9,7 @@ title: Samsung S5P/Exynos SoC series MIPI CSI-2 receiver (MIPI CSIS)
 maintainers:
   - Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
   - Sylwester Nawrocki <s.nawrocki@samsung.com>
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
 
 properties:
   compatible:
@@ -17,6 +18,7 @@ properties:
       - samsung,exynos4210-csis
       - samsung,exynos4212-csis
       - samsung,exynos5250-csis
+      - samsung,exynos5420-csis
 
   reg:
     maxItems: 1

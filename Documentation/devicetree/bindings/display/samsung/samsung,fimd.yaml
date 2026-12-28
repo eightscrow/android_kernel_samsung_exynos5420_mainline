@@ -108,7 +108,16 @@ properties:
     maxItems: 1
 
   reg:
-    maxItems: 1
+    minItems: 1
+    maxItems: 5
+
+  reg-names:
+    items:
+      - const: fimd
+      - const: bts0
+      - const: bts1
+      - const: drex0
+      - const: drex1
 
   samsung,invert-vden:
     type: boolean
@@ -120,10 +129,20 @@ properties:
     description:
       Video clock signal is inverted.
 
+  samsung,no-cursor-window:
+    type: boolean
+    description:
+      Offer window 4 as an overlay and not as a cursor.
+
   samsung,sysreg:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       Phandle to System Register syscon.
+
+  samsung,te-start:
+    type: boolean
+    description:
+      Start each frame with the tearing signal of the panel.
 
   '#size-cells':
     const: 0

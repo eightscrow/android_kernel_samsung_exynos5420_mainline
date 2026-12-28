@@ -4,13 +4,14 @@
 $id: http://devicetree.org/schemas/display/samsung/samsung,exynos5433-mic.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Samsung Exynos5433 SoC Mobile Image Compressor (MIC)
+title: Samsung Exynos5420 and Exynos5433 SoC Mobile Image Compressor (MIC)
 
 maintainers:
   - Inki Dae <inki.dae@samsung.com>
   - Seung-Woo Kim <sw0312.kim@samsung.com>
   - Kyungmin Park <kyungmin.park@samsung.com>
   - Krzysztof Kozlowski <krzk@kernel.org>
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
 
 description: |
   MIC (Mobile Image Compressor) resides between DECON and MIPI DSI. MIPI DSI is
@@ -21,7 +22,9 @@ description: |
 
 properties:
   compatible:
-    const: samsung,exynos5433-mic
+    enum:
+      - samsung,exynos5420-mic
+      - samsung,exynos5433-mic
 
   clocks:
     maxItems: 2
@@ -49,11 +52,26 @@ properties:
 
 required:
   - compatible
-  - clocks
-  - clock-names
   - ports
   - reg
-  - samsung,disp-syscon
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: samsung,exynos5433-mic
+    then:
+      required:
+        - clocks
+        - clock-names
+        - samsung,disp-syscon
+    else:
+      properties:
+        clocks: false
+        clock-names: false
+        samsung,disp-syscon: false
+      required:
+        - power-domains
 
 additionalProperties: false
 

@@ -89,6 +89,66 @@ properties:
     enum: [4300000, 4700000, 4800000, 4900000]
     default: 4300000
 
+  maxim,dcp-input-current-microamp:
+    description:
+      Input current limit with a dedicated charger. The default is the
+      fast charge current.
+
+  maxim,cdp-input-current-microamp:
+    description:
+      Input current limit with a charging downstream port.
+    default: 500000
+
+  maxim,cdp-charge-current-microamp:
+    description:
+      Charge current with a charging downstream port. The default
+      is the fast charge current.
+
+  maxim,sdp-input-current-microamp:
+    description:
+      Input current limit with a standard USB port.
+    default: 500000
+
+  maxim,sdp-charge-current-microamp:
+    description:
+      Charge current with a standard USB port. The default
+      is the fast charge current.
+
+  maxim,aca-input-current-microamp:
+    description:
+      Input current limit with an accessory charger adapter. The default is the
+      fast charge current.
+
+  maxim,aca-charge-current-microamp:
+    description:
+      Charge current with an accessory charger adapter. The default
+      is the fast charge current.
+
+  maxim,slow-input-current-microamp:
+    description:
+      Input current limit with a charger that offers 500 mA.
+    default: 500000
+
+  maxim,slow-charge-current-microamp:
+    description:
+      Charge current with a charger that offers 500 mA. The default
+      is the fast charge current.
+
+  maxim,fast-input-current-microamp:
+    description:
+      Input current limit with a charger that offers 1 A or more. The default is the
+      fast charge current.
+
+  maxim,fast-charge-current-microamp:
+    description:
+      Charge current with a charger that offers 1 A or more. The default
+      is the fast charge current.
+
+  maxim,temperature-supply:
+    description:
+      Fuel gauge that reports the temperature of the battery. The charger
+      stops outside the temperatures at which the battery may be charged.
+
   maxim,usb-connector:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:

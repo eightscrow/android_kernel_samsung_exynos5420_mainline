@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (C) 2026 eightscrow
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/samsung,s6tnmr7.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6TNMR7 2560x1600 AMOLED panel
+
+maintainers:
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
+
+description:
+  The timing controller receives MIC-compressed frame data over MIPI DSI.
+  It decompresses the data for the AMOLED panel.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: samsung,s6tnmr7
+
+  reg:
+    maxItems: 1
+
+  enable-gpios: true
+
+  err-gpios:
+    maxItems: 1
+    description: Active-high timing controller fault output.
+
+  ready-gpios:
+    maxItems: 1
+    description: Active-high timing controller ready output.
+
+  te-gpios: true
+
+  vdd-supply:
+    description: Panel supply.
+
+required:
+  - compatible
+  - reg
+  - enable-gpios
+  - ready-gpios
+  - vdd-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "samsung,s6tnmr7";
+            reg = <0>;
+            enable-gpios = <&gpg1 2 GPIO_ACTIVE_HIGH>;
+            err-gpios = <&gpx3 5 GPIO_ACTIVE_HIGH>;
+            ready-gpios = <&gpx3 6 GPIO_ACTIVE_HIGH>;
+            te-gpios = <&gpd1 7 GPIO_ACTIVE_HIGH>;
+            vdd-supply = <&ldo29_reg>;
+        };
+    };

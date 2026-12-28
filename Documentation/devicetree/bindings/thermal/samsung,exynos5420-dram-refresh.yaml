@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (C) 2026 eightscrow
+# Register layout: exynos5420-dram-refresh.c.
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/samsung,exynos5420-dram-refresh.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos5420 DRAM refresh rate cooling device
+
+maintainers:
+  - eightscrow <183341520+eightscrow@users.noreply.github.com>
+
+description:
+  Increases the memory refresh rate on both DREX controllers when DRAM is
+  hot. The cooling state selects the refresh interval.
+
+properties:
+  compatible:
+    const: samsung,exynos5420-dram-refresh
+
+  reg:
+    items:
+      - description: DREX0 auto-refresh interval register
+      - description: DREX1 auto-refresh interval register
+
+  '#cooling-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - '#cooling-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    dram-refresh@10c20030 {
+        compatible = "samsung,exynos5420-dram-refresh";
+        reg = <0x10c20030 0x4>, <0x10c30030 0x4>;
+        #cooling-cells = <2>;
+    };

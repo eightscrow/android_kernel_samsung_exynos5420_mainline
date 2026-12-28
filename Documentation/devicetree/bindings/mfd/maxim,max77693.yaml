@@ -66,6 +66,10 @@ properties:
           audio-video (av) cable.
         type: boolean
 
+      maxim,detcable-delay-ms:
+        description: Time from the probe to the first cable detection.
+        default: 20000
+
       maxim,safeout-for-usb:
         description: Some chips need to have Safeout1 enabled
           during USB peripheral mode for it to work.
@@ -87,6 +91,9 @@ properties:
 
       pwms:
         maxItems: 1
+
+      maxim,max-duty-ns:
+        description: Longest pulse the motor may get.
 
     required:
       - compatible
