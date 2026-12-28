@@ -641,4 +641,16 @@ config USB_RTL8153_ECM
 	  CONFIG_USB_RTL8152 is not set, or the RTL8153 device is not
 	  supported by r8152 driver.
 
+config USB_NET_SIPC5_HSIC
+	tristate "Intel XMM7160 modem on HSIC"
+	depends on GPIOLIB && GENERIC_PHY && OF && RFKILL
+	depends on USB_EHCI_EXYNOS
+	help
+	  Say M here for the LTE modem of the Samsung Galaxy Tab S 10.5
+	  (SM-T805). The driver starts the modem, wakes the USB link from
+	  both sides and passes messages through /dev/sipc5. Mobile data
+	  goes through cdc_ncm.
+
+	  The module will be called sipc5-hsic.
+
 endif # USB_NET_DRIVERS
