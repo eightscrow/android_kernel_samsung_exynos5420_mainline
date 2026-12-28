@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
+#include <linux/soc/samsung/exynos5420-cluster.h>
 #include <linux/soc/samsung/exynos-chipid.h>
 #include <linux/thermal.h>
 #include <linux/units.h>
@@ -124,6 +125,11 @@ static int exynos_asv_update_opps(struct exynos_asv *asv)
 
 		dev_pm_opp_put_opp_table(opp_table);
 	}
+
+	/* The A7 cluster of a board where its cores are no possible CPUs */
+	cpu = exynos5420_kfc_device();
+	if (cpu && nr_cpu_ids <= 4 && dev_pm_opp_get_opp_count(cpu) > 0)
+		exynos_asv_update_cpu_opps(asv, cpu);
 
 	return	0;
 }
