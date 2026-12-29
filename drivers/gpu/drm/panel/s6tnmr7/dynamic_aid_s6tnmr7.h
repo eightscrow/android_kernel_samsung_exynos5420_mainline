@@ -546,10 +546,36 @@ static const struct rgb_t offset_color[IBRIGHTNESS_MAX][IV_MAX] =
 };
 
 /* ELVSS up to a luminance, in the column for ACL off */
-static const struct {
+struct elvss_t {
 	unsigned int nits;
 	u8 value;
-} elvss_table[] = {
+};
+
+#define ELVSS_MAX	18
+
+static const struct elvss_t elvss_table_RevD[ELVSS_MAX] = {
+	{ 105, 0x1f },
+	{ 111, 0x1f },
+	{ 119, 0x1f },
+	{ 126, 0x1f },
+	{ 134, 0x1f },
+	{ 143, 0x1f },
+	{ 152, 0x1f },
+	{ 162, 0x1f },
+	{ 172, 0x1f },
+	{ 183, 0x1f },
+	{ 195, 0x1f },
+	{ 207, 0x1f },
+	{ 220, 0x1e },
+	{ 234, 0x1d },
+	{ 249, 0x1c },
+	{ 265, 0x1b },
+	{ 282, 0x1a },
+	{ 300, 0x19 },
+};
+
+/* From revision 4 on */
+static const struct elvss_t elvss_table[ELVSS_MAX] = {
 	{ 105, 0x1f },
 	{ 111, 0x1f },
 	{ 119, 0x1f },

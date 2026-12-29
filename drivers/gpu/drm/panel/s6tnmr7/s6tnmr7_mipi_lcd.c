@@ -34,6 +34,8 @@
 #include <drm/drm_probe_helper.h>
 
 #include "dynamic_aid_s6tnmr7.h"
+#include "dynamic_aid_s6tnmr7_RevC.h"
+#include "dynamic_aid_s6tnmr7_RevF.h"
 
 #define REG_ID			0x04
 #define REG_GAMMA		0x83
@@ -71,6 +73,52 @@ enum {
 	RAW_SIZE
 };
 
+/* What differs between the panel revisions */
+struct s6tnmr7_dimming {
+	const int *vregout_voltage;
+	const int *brightness_base;
+	const int (*offset_gradation)[IV_MAX];
+	const struct rgb_t (*offset_color)[IV_MAX];
+	const unsigned char (*aor_cmd)[3];
+	const struct elvss_t *elvss;
+};
+
+static const struct s6tnmr7_dimming s6tnmr7_dimming_rev_c = {
+	.vregout_voltage = vregout_voltage_table_RevC,
+	.brightness_base = brightness_base_table_RevC,
+	.offset_gradation = offset_gradation_RevC,
+	.offset_color = offset_color_RevC,
+	.aor_cmd = aor_cmd_RevC,
+	.elvss = elvss_table_RevD,
+};
+
+static const struct s6tnmr7_dimming s6tnmr7_dimming_rev_d = {
+	.vregout_voltage = vregout_voltage_table_RevF,
+	.brightness_base = brightness_base_table_RevF,
+	.offset_gradation = offset_gradation_RevF,
+	.offset_color = offset_color_RevF,
+	.aor_cmd = aor_cmd_RevF,
+	.elvss = elvss_table_RevD,
+};
+
+static const struct s6tnmr7_dimming s6tnmr7_dimming_rev_f = {
+	.vregout_voltage = vregout_voltage_table_RevF,
+	.brightness_base = brightness_base_table_RevF,
+	.offset_gradation = offset_gradation_RevF,
+	.offset_color = offset_color_RevF,
+	.aor_cmd = aor_cmd_RevF,
+	.elvss = elvss_table,
+};
+
+static const struct s6tnmr7_dimming s6tnmr7_dimming_latest = {
+	.vregout_voltage = vregout_voltage_table,
+	.brightness_base = brightness_base_table,
+	.offset_gradation = offset_gradation,
+	.offset_color = offset_color,
+	.aor_cmd = aor_cmd,
+	.elvss = elvss_table,
+};
+
 struct s6tnmr7 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -90,6 +138,7 @@ struct s6tnmr7 {
 	int level;		/* in the panel, -1: not known */
 
 	bool calibrated;
+	const struct s6tnmr7_dimming *dimming;
 	u8 elvss_normal;
 	u8 gamma[NUM_LEVELS][1 + CI_MAX * RAW_SIZE];
 };
@@ -203,12 +252,25 @@ static void s6tnmr7_pack_gamma(const int *points, u8 *raw)
 	}
 }
 
+static const struct s6tnmr7_dimming *s6tnmr7_get_dimming(u8 revision)
+{
+	if (revision < 3)
+		return &s6tnmr7_dimming_rev_c;
+	if (revision < 4)
+		return &s6tnmr7_dimming_rev_d;
+	if (revision < 6)
+		return &s6tnmr7_dimming_rev_f;
+
+	return &s6tnmr7_dimming_latest;
+}
+
 static int s6tnmr7_calculate_gamma(struct s6tnmr7 *s6, const u8 *raw)
 {
+	const struct s6tnmr7_dimming *dimming = s6->dimming;
 	int offsets[NUM_POINTS];
 	struct dynamic_aid_param_t param = {
-		.vreg = vregout_voltage_table[0],
-		.vref_h = vregout_voltage_table[1],
+		.vreg = dimming->vregout_voltage[0],
+		.vref_h = dimming->vregout_voltage[1],
 		.iv_tbl = index_voltage_table,
 		.iv_max = IV_MAX,
 		.mtp = offsets,
@@ -217,11 +279,11 @@ static int s6tnmr7_calculate_gamma(struct s6tnmr7 *s6, const u8 *raw)
 		.vt_voltage_value = vt_voltage_value,
 		.ibr_tbl = index_brightness_table,
 		.ibr_max = NUM_LEVELS,
-		.br_base = brightness_base_table,
+		.br_base = dimming->brightness_base,
 		.gc_tbls = gamma_curve_tables,
 		.gc_lut = gamma_curve_lut,
-		.offset_gra = offset_gradation,
-		.offset_color = offset_color,
+		.offset_gra = dimming->offset_gradation,
+		.offset_color = dimming->offset_color,
 	};
 	int i, ret;
 
@@ -261,9 +323,7 @@ static int s6tnmr7_calibrate(struct s6tnmr7 *s6)
 		return ctx.accum_err;
 
 	dev_info(&s6->dsi->dev, "panel %*ph\n", (int)sizeof(id), id);
-	if (id[2] < 6)
-		dev_warn(&s6->dsi->dev,
-			 "no dimming tables for this old panel, the colors will be off\n");
+	s6->dimming = s6tnmr7_get_dimming(id[2]);
 
 	/* open the registers for the tests in the factory */
 	s6tnmr7_write(&ctx, (u8[]){ 0xf0, 0x5a, 0x5a }, 3);
@@ -272,7 +332,9 @@ static int s6tnmr7_calibrate(struct s6tnmr7 *s6)
 
 	for (c = 0; c < CI_MAX; c++)
 		s6tnmr7_get(&ctx, mtp_addr[c], raw + c * RAW_SIZE, RAW_SIZE);
-	s6tnmr7_get(&ctx, ADDR_ELVSS_NORMAL, &s6->elvss_normal, 1);
+	/* the vendor driver writes zero on panels before revision 3 */
+	if (id[2] >= 3)
+		s6tnmr7_get(&ctx, ADDR_ELVSS_NORMAL, &s6->elvss_normal, 1);
 	if (ctx.accum_err)
 		return ctx.accum_err;
 
@@ -300,15 +362,16 @@ static int s6tnmr7_get_level(int brightness)
 	return level;
 }
 
-static u8 s6tnmr7_get_elvss(int level)
+static u8 s6tnmr7_get_elvss(struct s6tnmr7 *s6, int level)
 {
+	const struct elvss_t *elvss = s6->dimming->elvss;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(elvss_table) - 1; i++)
-		if (index_brightness_table[level] <= elvss_table[i].nits)
+	for (i = 0; i < ELVSS_MAX - 1; i++)
+		if (index_brightness_table[level] <= elvss[i].nits)
 			break;
 
-	return elvss_table[i].value;
+	return elvss[i].value;
 }
 
 /*
@@ -332,8 +395,9 @@ static int s6tnmr7_set_brightness(struct s6tnmr7 *s6)
 		return ret;
 
 	s6tnmr7_write(&ctx, s6->gamma[level], sizeof(s6->gamma[level]));
-	s6tnmr7_write(&ctx, aor_cmd[level], sizeof(aor_cmd[level]));
-	s6tnmr7_set(&ctx, ADDR_ELVSS, s6tnmr7_get_elvss(level));
+	s6tnmr7_write(&ctx, s6->dimming->aor_cmd[level],
+		      sizeof(s6->dimming->aor_cmd[level]));
+	s6tnmr7_set(&ctx, ADDR_ELVSS, s6tnmr7_get_elvss(s6, level));
 	s6tnmr7_set(&ctx, ADDR_UPDATE, 0x01);
 
 	samsung_dsim_cmd_tx_end(s6->dsi->host);

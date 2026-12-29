@@ -1,14 +1,17 @@
-#ifndef __DYNAMIC_AID_XXXX_H_REVF
-#define __DYNAMIC_AID_XXXX_H_REVF __FILE__
-
-
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Samsung S6TNMR7 dimming tables, for panels of the revisions 3 to 5
+ *
+ * Copyright (c) 2013-2014 Samsung Electronics
+ */
+#ifndef __DYNAMIC_AID_S6TNMR7_REVF_H
+#define __DYNAMIC_AID_S6TNMR7_REVF_H
 
 static const int vregout_voltage_table_RevF[IBRIGHTNESS_MAX] =
 {
 	6700, /* VREG_OUT x 1000 */
 	261000 /* VREFH_OUT x 100000 */
 };
-
 
 static const int brightness_base_table_RevF[IBRIGHTNESS_MAX] =
 {
@@ -76,7 +79,6 @@ static const int brightness_base_table_RevF[IBRIGHTNESS_MAX] =
 	300,	/* IBRIGHTNESS_300NT */
 
 };
-
 
 static const unsigned char aor_cmd_RevF[IBRIGHTNESS_MAX][3] =
 {
@@ -276,4 +278,4 @@ static const struct rgb_t offset_color_RevF[IBRIGHTNESS_MAX][IV_MAX] =
 	{{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}},{{0, 0, 0}}} /* IBRIGHTNESS_300NT */
 };
 
-#endif /* __DYNAMIC_AID_XXXX_D_H_REVF */
+#endif /* __DYNAMIC_AID_S6TNMR7_REVF_H */
