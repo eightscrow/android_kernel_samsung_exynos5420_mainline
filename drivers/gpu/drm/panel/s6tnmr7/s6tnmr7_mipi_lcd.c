@@ -575,7 +575,7 @@ static int s6tnmr7_disable(struct drm_panel *panel)
 	}
 
 	mipi_dsi_dcs_set_display_off_multi(&ctx);
-	mipi_dsi_msleep(&ctx, 160);
+	msleep(160);
 
 	/* Complete the disable even if the transfer failed. */
 	return 0;
