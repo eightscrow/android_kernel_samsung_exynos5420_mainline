@@ -318,11 +318,16 @@ static int s6tnmr7_calibrate(struct s6tnmr7 *s6)
 	u8 raw[CI_MAX * RAW_SIZE], id[3];
 	int c;
 
+	s6->elvss_normal = 0;
+
 	s6tnmr7_read(&ctx, REG_ID, id, sizeof(id));
 	if (ctx.accum_err)
 		return ctx.accum_err;
 
 	dev_info(&s6->dsi->dev, "panel %*ph\n", (int)sizeof(id), id);
+	if (id[0] != 0x52 || id[1] != 0x90 || id[2] > 7)
+		return -ENODEV;
+
 	s6->dimming = s6tnmr7_get_dimming(id[2]);
 
 	/* open the registers for the tests in the factory */
@@ -337,6 +342,10 @@ static int s6tnmr7_calibrate(struct s6tnmr7 *s6)
 		s6tnmr7_get(&ctx, ADDR_ELVSS_NORMAL, &s6->elvss_normal, 1);
 	if (ctx.accum_err)
 		return ctx.accum_err;
+
+	for (c = 0; c < CI_MAX; c++)
+		if (raw[c * RAW_SIZE + RAW_VT] >= ARRAY_SIZE(vt_voltage_value))
+			return -EINVAL;
 
 	return s6tnmr7_calculate_gamma(s6, raw);
 }
@@ -448,13 +457,16 @@ static int s6tnmr7_power_on(struct s6tnmr7 *s6)
 static int s6tnmr7_init(struct s6tnmr7 *s6)
 {
 	struct mipi_dsi_multi_context ctx = { .dsi = s6->dsi };
-	int ret;
+	int tries = 5, ret;
 
-	if (!s6->calibrated) {
+	while (!s6->calibrated) {
 		ret = s6tnmr7_calibrate(s6);
-		if (ret)
+		if (!ret)
+			s6->calibrated = true;
+		else if (!--tries)
 			return ret;
-		s6->calibrated = true;
+		else
+			msleep(20);
 	}
 
 	/* no dimming of bright pictures */
