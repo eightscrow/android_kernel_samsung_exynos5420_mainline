@@ -732,6 +732,13 @@ static int s6tnmr7_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(s6->vdd), "no vdd\n");
 
 	/* off: the bootloader has left the panel on, prepare() starts it */
+	if (regulator_is_enabled(s6->vdd) > 0) {
+		ret = regulator_enable(s6->vdd);
+		if (ret)
+			return dev_err_probe(dev, ret, "no vdd\n");
+		regulator_disable(s6->vdd);
+		usleep_range(5000, 10000);
+	}
 	s6->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(s6->enable_gpio))
 		return dev_err_probe(dev, PTR_ERR(s6->enable_gpio),
