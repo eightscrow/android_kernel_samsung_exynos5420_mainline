@@ -445,10 +445,12 @@ static int s6tnmr7_power_on(struct s6tnmr7 *s6)
 	msleep(150);
 	while (!(ready = gpiod_get_value_cansleep(s6->ready_gpio)) && tries--)
 		msleep(30);
-	if (ready <= 0) {
+	if (ready < 0) {
 		s6tnmr7_power_off(s6);
-		return ready ?: -ETIMEDOUT;
+		return ready;
 	}
+	if (!ready)
+		dev_warn(&s6->dsi->dev, "no ready signal\n");
 	usleep_range(5000, 10000);
 
 	return 0;
